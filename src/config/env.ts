@@ -12,6 +12,10 @@ const envSchema = z.object({
   TELEGRAM_WEBHOOK_SECRET: z.string().default(""),
   PUBLIC_BASE_URL: z.string().default("http://localhost:3000"),
   ALLOWED_TELEGRAM_IDS: z.string().default(""),
+  // The allowlist is INERT unless this is explicitly true. Public launch
+  // default: anyone can use the bot. Set ENABLE_TELEGRAM_ALLOWLIST=true to
+  // re-enable private-beta gating via ALLOWED_TELEGRAM_IDS.
+  ENABLE_TELEGRAM_ALLOWLIST: z.string().default("false").transform((v) => v === "true"),
   ADMIN_TELEGRAM_IDS: z.string().default(""),
   ADMIN_ALERT_CHAT_ID: z.string().default(""),
 

@@ -80,7 +80,10 @@ export function createBot(): Bot<MyContext> {
       return ctx.reply("System is under maintenance. Please try again later.");
     }
 
+    // Private-beta gate is INERT unless explicitly enabled (public launch
+    // default). ALLOWED_TELEGRAM_IDS alone does nothing anymore.
     if (
+      env.ENABLE_TELEGRAM_ALLOWLIST &&
       env.ALLOWED_TELEGRAM_IDS &&
       !env.ALLOWED_TELEGRAM_IDS.split(",").includes(String(ctx.from.id))
     ) {
