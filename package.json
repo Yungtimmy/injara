@@ -10,6 +10,7 @@
     "dev": "tsx watch src/index.ts",
     "dev:worker": "cross-env PROCESS_ROLE=worker tsx watch src/index.ts",
     "build": "tsc",
+    "postinstall": "prisma generate",
     "start": "node dist/index.js",
     "start:worker": "cross-env PROCESS_ROLE=worker node dist/index.js",
     "lint": "eslint src/ --ext .ts",
