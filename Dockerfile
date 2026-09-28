@@ -1,6 +1,10 @@
 FROM node:22-slim
 WORKDIR /app
 
+# Prisma needs a detectable OpenSSL (bookworm ships libssl3 but detection
+# can fail, defaulting to a 1.1.x engine that fails at runtime).
+RUN apt-get update -y && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+
 # Deps first for layer caching. prisma/ is needed because postinstall
 # runs `prisma generate`. --include=dev guarantees tsc is installed even
 # if the builder injects NODE_ENV=production.
