@@ -1,4 +1,4 @@
-export const MIN_INJ = "0.05";
+export const MIN_INJ = "0.1";
 export const MAX_INJ = "50";
 export const INJ_DECIMALS = 18;
 export const INJ_DENOM = "inj";

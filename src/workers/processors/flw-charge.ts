@@ -70,7 +70,7 @@ export async function processFlwCharge(job: any): Promise<void> {
         {
           txRef,
           status: verifyResult.data?.status,
-          expectedKobo: (BigInt(order.ngnAmountKobo) + BigInt(order.feeKobo)).toString(),
+          expectedKobo: BigInt(order.ngnAmountKobo).toString(),
           flwAmount: verifyResult.data?.amount,
           flwChargedAmount: verifyResult.data?.charged_amount,
         },
@@ -101,18 +101,21 @@ export async function processFlwCharge(job: any): Promise<void> {
       },
     });
 
+    // ngnAmountKobo is the full charge (gross + fee); split it so the gross
+    // INJ value lands in clearing and the platform fee is booked as revenue.
+    const grossKobo = order.ngnAmountKobo - order.feeKobo;
     const bookTxId = `buy_ngn_captured:${order.id}`;
     await postTx(tx, bookTxId, order.id, [
       {
         account: "TREASURY_NGN_FLW",
         asset: "NGN",
-        amountBase: order.ngnAmountKobo.toString(),
+        amountBase: grossKobo.toString(),
         direction: "debit",
       },
       {
         account: "USER_CLEARING_NGN",
         asset: "NGN",
-        amountBase: order.ngnAmountKobo.toString(),
+        amountBase: grossKobo.toString(),
         direction: "credit",
       },
       {

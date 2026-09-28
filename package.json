@@ -8,10 +8,10 @@
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "dev:worker": "PROCESS_ROLE=worker tsx watch src/index.ts",
+    "dev:worker": "cross-env PROCESS_ROLE=worker tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
-    "start:worker": "PROCESS_ROLE=worker node dist/index.js",
+    "start:worker": "cross-env PROCESS_ROLE=worker node dist/index.js",
     "lint": "eslint src/ --ext .ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -41,6 +41,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "cross-env": "^10.1.0",
     "eslint": "^9.0.0",
     "prisma": "^6.1.0",
     "tsx": "^4.19.0",

@@ -6,11 +6,14 @@ import {
   koboToNgnString,
   buyPayableKobo,
   sellPayoutKobo,
+  sellPayoutFromOrder,
   flwAmountToKobo,
+  isSuccessfulBuyCharge,
   parseInjBase,
   addBase,
   subBase,
   cmpBase,
+  availableInjBase,
 } from "../../src/domain/money.js";
 
 describe("money", () => {
@@ -67,6 +70,25 @@ describe("money", () => {
     });
   });
 
+  describe("availableInjBase", () => {
+    const gas = injHumanToBase("0.05");
+
+    it("subtracts on-chain, reserved, and gas buffer", () => {
+      expect(availableInjBase(injHumanToBase("5"), "0", gas)).toBe(
+        injHumanToBase("4.95"),
+      );
+      expect(availableInjBase(injHumanToBase("1"), injHumanToBase("0.5"), gas)).toBe(
+        injHumanToBase("0.45"),
+      );
+    });
+
+    it("floors at zero instead of throwing on an underfunded treasury", () => {
+      expect(availableInjBase("0", "0", gas)).toBe("0");
+      expect(availableInjBase(injHumanToBase("1"), injHumanToBase("1"), gas)).toBe("0");
+      expect(availableInjBase(injHumanToBase("0.01"), "0", gas)).toBe("0");
+    });
+  });
+
   describe("cmpBase", () => {
     it("compares correctly", () => {
       expect(cmpBase("1", "2")).toBe(-1);
@@ -107,6 +129,49 @@ describe("money", () => {
     });
   });
 
+  describe("isSuccessfulBuyCharge (K20)", () => {
+    const order = { paymentReference: "injara_buy_buy_20260920_k7q2", ngnAmountKobo: 1_292_868n };
+    const ok = {
+      data: {
+        status: "successful",
+        currency: "NGN",
+        tx_ref: order.paymentReference,
+        amount: "12928.68",
+      },
+    };
+
+    it("accepts an exact amount match on the full charge", () => {
+      expect(isSuccessfulBuyCharge(ok, order)).toBe(true);
+    });
+
+    it("never fulfills from charged_amount alone", () => {
+      expect(
+        isSuccessfulBuyCharge(
+          { data: { ...ok.data, amount: "12000.00", charged_amount: "12928.68" } },
+          order,
+        ),
+      ).toBe(false);
+    });
+
+    it("rejects an amount mismatch", () => {
+      expect(
+        isSuccessfulBuyCharge({ data: { ...ok.data, amount: "12928.67" } }, order),
+      ).toBe(false);
+    });
+
+    it("rejects wrong status, currency, or tx_ref", () => {
+      expect(isSuccessfulBuyCharge({ data: { ...ok.data, status: "failed" } }, order)).toBe(false);
+      expect(isSuccessfulBuyCharge({ data: { ...ok.data, currency: "USD" } }, order)).toBe(false);
+      expect(isSuccessfulBuyCharge({ data: { ...ok.data, tx_ref: "other" } }, order)).toBe(false);
+    });
+
+    it("rejects a missing or empty verification", () => {
+      expect(isSuccessfulBuyCharge(null, order)).toBe(false);
+      expect(isSuccessfulBuyCharge(undefined, order)).toBe(false);
+      expect(isSuccessfulBuyCharge({ data: null }, order)).toBe(false);
+    });
+  });
+
   describe("sellPayoutKobo", () => {
     it("calculates sell payout correctly", () => {
       const result = sellPayoutKobo("2", "3000000", 200, 1075n);
@@ -119,6 +184,17 @@ describe("money", () => {
       expect(() => sellPayoutKobo("0.001", "3000000", 200, 10000000n)).toThrow(
         "payout non-positive",
       );
+    });
+
+    it("sellPayoutFromOrder matches sellPayoutKobo for a persisted order", () => {
+      // gross 600000000, fee 12000000, flw 1075 -> payout 587998925
+      const fromOrder = sellPayoutFromOrder(
+        { ngnAmountKobo: 600_000_000n, feeKobo: 12_000_000n },
+        1075n,
+      );
+      const fromQuote = sellPayoutKobo("2", "3000000", 200, 1075n);
+      expect(fromOrder).toBe(587_998_925n);
+      expect(fromOrder).toBe(fromQuote.payout);
     });
   });
 });

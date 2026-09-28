@@ -1,5 +1,6 @@
 import type { User, Order } from "@prisma/client";
-import { koboToNgnString, injBaseToHuman } from "../domain/money.js";
+import { koboToNgnString, injBaseToHuman, sellPayoutFromOrder } from "../domain/money.js";
+import { FLW_PAYOUT_FEE_KOBO } from "../config/constants.js";
 import { childLogger } from "../utils/logger.js";
 
 const log = childLogger({ service: "notifications" });
@@ -47,7 +48,10 @@ export async function notifyBuyComplete(order: Order & { user: User }): Promise<
 
 export async function notifySellComplete(order: Order & { user: User }): Promise<void> {
   const injHuman = injBaseToHuman(order.injAmountBase);
-  const ngnHuman = koboToNgnString(order.ngnAmountKobo);
+  // What actually landed in the user's bank account (net of fees).
+  const ngnHuman = koboToNgnString(
+    sellPayoutFromOrder(order, FLW_PAYOUT_FEE_KOBO),
+  );
 
   const msg = [
     `Sell Order Completed`,

@@ -50,7 +50,11 @@ const envSchema = z.object({
   DAILY_USER_NGN_KOBO: z.coerce.number().int().default(10_000_000),
   MAX_PAYABLE_KOBO: z.coerce.number().int().default(10_000_000),
   LIFETIME_USER_NGN_KOBO: z.coerce.number().int().default(50_000_000),
-  FLW_NGN_BALANCE_KOBO: z.coerce.number().int().optional(),
+  // Optional ops override for the NGN inventory pool. An EMPTY value in .env
+  // must be treated as unset — z.coerce would otherwise turn "" into 0 and
+  // silently pin the sellable NGN pool to zero.
+  FLW_NGN_BALANCE_KOBO: z
+    .preprocess((v) => (v === "" || v === undefined ? undefined : v), z.coerce.number().int().optional()),
 
   MAINTENANCE_MODE: z.string().default("false").transform((v) => v === "true"),
   BUY_ENABLED: z.string().default("true").transform((v) => v === "true"),
@@ -71,4 +75,22 @@ export function getEnv(): Env {
 
 export function getEnvUnsafe(): Env {
   return _env!;
+}
+
+/**
+ * Runtime override for the maintenance (trading-halt) flag. The env schema
+ * value is cached at boot, so admin halt/resume must mutate the cached env —
+ * writing process.env has no effect once parsing has happened.
+ */
+let maintenanceOverride: boolean | null = null;
+
+export function setMaintenanceMode(enabled: boolean): void {
+  maintenanceOverride = enabled;
+  if (_env) {
+    _env = { ..._env, MAINTENANCE_MODE: enabled };
+  }
+}
+
+export function getMaintenanceOverride(): boolean | null {
+  return maintenanceOverride;
 }

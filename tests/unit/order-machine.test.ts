@@ -14,6 +14,10 @@ describe("order-machine", () => {
     expect(canTransition("BUY", "AWAITING_PAYMENT", "PAYMENT_CONFIRMED")).toBe(true);
   });
 
+  it("allows AWAITING_PAYMENT -> QUOTED for BUY (failed payment-link compensation)", () => {
+    expect(canTransition("BUY", "AWAITING_PAYMENT", "QUOTED")).toBe(true);
+  });
+
   it("does not allow COMPLETED -> anything for BUY", () => {
     expect(canTransition("BUY", "COMPLETED", "QUOTED")).toBe(false);
   });

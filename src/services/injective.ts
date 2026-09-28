@@ -50,10 +50,14 @@ async function lazyInit() {
 
 export async function getBankBalance(address: string): Promise<string> {
   await lazyInit();
-  const { amount } = await _bankApi.fetchBalance({
+  const balance = await _bankApi.fetchBalance({
     accountAddress: address,
     denom: "inj",
   });
+  // ChainGrpcBankApi (pinned 1.20.34) returns `{ denom, amount }` where amount
+  // is the base-unit string. Some other shapes nest it as `{ amount: { amount } }`.
+  const amount = balance?.amount;
+  if (typeof amount === "string") return amount;
   return amount?.amount ?? "0";
 }
 
@@ -79,49 +83,85 @@ export async function searchByMemo(
 ): Promise<IncomingTx[]> {
   await lazyInit();
   const endpoints = getEndpoints();
-  const results: IncomingTx[] = [];
+  const tmBase = ((endpoints as any).tm ?? (endpoints as any).rpc ?? "").replace(/\/$/, "");
+  const rest = ((endpoints as any).rest ?? "").replace(/\/$/, "");
+  if (!tmBase || !rest) throw new Error("Missing Tendermint RPC or LCD endpoint");
 
-  try {
-    const tmUrl = `${(endpoints as any).tm?.replace(/\/$/, "")}/tx_search?query="memo='${memo}'"&per_page=100${minHeight ? `&minHeight=${minHeight}` : ""}`;
-    const response = await fetch(tmUrl, {
-      signal: AbortSignal.timeout(15_000),
-    });
-    const data = (await response.json()) as {
-      result?: { txs: any[] };
-    };
+  // Memos are NOT a searchable index on Injective mainnet sentries, but bank
+  // transfer events ARE (transfer.sender / transfer.recipient). The treasury
+  // is one side of every tx we care about, so: (1) collect candidate hashes
+  // from real-time tx_search, (2) fetch each tx's full JSON body from the LCD
+  // and match the memo client-side. The per-hash LCD endpoint decodes the raw
+  // tx and does not depend on the broken indexer query service.
+  const queries = [
+    `transfer.recipient='${_treasuryAddress}'`,
+    `transfer.sender='${_treasuryAddress}'`,
+  ];
+  if (minHeight) queries.push(`tx.height>=${minHeight}`);
 
-    if (data.result?.txs) {
-      for (const tx of data.result.txs) {
-        const parsed = parseTxResult(tx);
-        if (parsed) results.push(parsed);
-      }
+  const hashes = new Set<string>();
+  for (const q of queries) {
+    try {
+      const url = `${tmBase}/tx_search?query=${encodeURIComponent(`"${q}"`)}&per_page=100&order_by=${encodeURIComponent('"desc"')}`;
+      const r = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+      if (!r.ok) continue;
+      const d = (await r.json()) as {
+        result?: { txs?: Array<{ hash: string }> };
+      };
+      for (const t of d.result?.txs ?? []) hashes.add(t.hash);
+    } catch (err) {
+      log.warn({ err, query: q }, "tx_search candidate query failed");
     }
-  } catch (err) {
-    log.warn({ err, memo }, "tm tx_search failed");
   }
 
+  const results: IncomingTx[] = [];
+  for (const hash of hashes) {
+    try {
+      const r = await fetch(`${rest}/cosmos/tx/v1beta1/txs/${hash}`, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!r.ok) continue;
+      const d = (await r.json()) as any;
+      const body = d.tx?.body;
+      if (body?.memo !== memo) continue;
+      const parsed = incomingTxFromLcdTx(body, d.tx_response ?? {});
+      if (parsed) results.push(parsed);
+    } catch {
+      // Skip unreadable candidates; they'll be retried on the next poll.
+    }
+  }
   return results;
 }
 
-function parseTxResult(tx: any): IncomingTx | null {
+/**
+ * Extract an IncomingTx from an LCD tx body + response. Only MsgSend (bank)
+ * messages with a plain `inj` amount are relevant; IBC and exchange messages
+ * are ignored.
+ */
+function incomingTxFromLcdTx(body: any, resp: any): IncomingTx | null {
   try {
-    const hash = tx.hash;
-    const height = BigInt(tx.height);
-    const code = tx.result?.code ?? 0;
-
-    const body = tx.tx?.value?.msg?.[0]?.value;
-    if (!body) return null;
-
-    return {
-      txHash: hash,
-      height,
-      fromAddress: body.from_address ?? "",
-      toAddress: body.to_address ?? "",
-      denom: body.amount?.denom ?? "inj",
-      amount: body.amount?.amount ?? "0",
-      memo: tx.tx?.value?.memo ?? "",
-      code,
-    };
+    for (const msg of body?.messages ?? []) {
+      const typeUrl: string = msg["@type"] ?? msg.type ?? "";
+      if (!typeUrl.includes("MsgSend")) continue;
+      const amounts: Array<{ denom: string; amount: string }> = Array.isArray(
+        msg.amount,
+      )
+        ? msg.amount
+        : [];
+      const amt = amounts.find((a) => a.denom === "inj");
+      if (!amt) continue;
+      return {
+        txHash: resp.txhash ?? "",
+        height: BigInt(resp.height ?? "0"),
+        fromAddress: msg.from_address ?? "",
+        toAddress: msg.to_address ?? "",
+        denom: "inj",
+        amount: amt.amount ?? "0",
+        memo: body.memo ?? "",
+        code: resp.code ?? 0,
+      };
+    }
+    return null;
   } catch {
     return null;
   }

@@ -1,3 +1,4 @@
+import { Bot } from "grammy";
 import { getEnv } from "./config/env.js";
 import { logger } from "./utils/logger.js";
 import { prisma } from "./db/prisma.js";
@@ -13,6 +14,7 @@ import { runPaymentWindowSweeper } from "./workers/payment-window-sweeper.js";
 import { runQuoteSweeper } from "./workers/quote-sweeper.js";
 import { runDepositWindowSweeper } from "./workers/deposit-window-sweeper.js";
 import { runDepositWatcher } from "./workers/deposit-watcher.js";
+import { runTreasurySyncer } from "./workers/treasury-syncer.js";
 
 const log = logger;
 
@@ -62,11 +64,18 @@ async function startApp(env: ReturnType<typeof getEnv>) {
 async function startWorker(env: ReturnType<typeof getEnv>) {
   log.info("Starting worker processes");
 
+  // The worker posts Telegram notifications (order complete, expiry, admin
+  // alerts). Give the notifier a bot API client WITHOUT starting polling —
+  // only the app process polls. Without this, every notify* call is a no-op.
+  const notifierBot = new Bot(env.TELEGRAM_BOT_TOKEN);
+  setBot(notifierBot);
+
   const processors = [
     runOutboxProcessor(),
     runPaymentWindowSweeper(),
     runQuoteSweeper(),
     runDepositWindowSweeper(),
+    runTreasurySyncer(),
   ];
 
   if (env.DEPOSIT_MODE === "memo") {

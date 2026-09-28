@@ -1,19 +1,26 @@
 import { InlineKeyboard } from "grammy";
 
-export function mainMenu(): InlineKeyboard {
-  const kb = new InlineKeyboard()
-    .text("Buy INJ", "m:buy")
-    .text("Sell INJ", "m:sell")
+function addMenuRows(kb: InlineKeyboard): InlineKeyboard {
+  return kb
+    .text("BUY INJ", "m:buy")
+    .text("SELL INJ", "m:sell")
     .row()
-    .text("Bank Accounts", "m:banks")
-    .text("Check Order", "m:status")
+    .text("BANK ACCOUNTS", "m:banks")
+    .text("ORDERS", "m:status")
     .row()
-    .text("History", "m:hist")
-    .text("Help", "m:help")
+    .text("WITHDRAW", "m:withdraw")
+    .text("HELP", "m:help")
     .row()
-    .text("Support", "m:support");
+    .url("SUPPORT", "https://t.me/tebasv2");
+}
 
-  return kb;
+export function mainMenu(): InlineKeyboard {
+  return addMenuRows(new InlineKeyboard());
+}
+
+/** Main menu plus a one-tap copy-address row on top (for the welcome screen). */
+export function welcomeKeyboard(injAddress: string): InlineKeyboard {
+  return addMenuRows(new InlineKeyboard().copyText("📋 Copy Address", injAddress).row());
 }
 
 export function adminMenu(): InlineKeyboard {
@@ -25,7 +32,6 @@ export function adminMenu(): InlineKeyboard {
     .text("Users", "a:users")
     .row()
     .text("Revenue", "a:revenue")
-    .text("Unmatched", "a:unmatched")
     .row()
     .text("Halt Trading", "a:halt")
     .text("Resume Trading", "a:resume");

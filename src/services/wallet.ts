@@ -1,12 +1,37 @@
 import { DirectSecp256k1HdWallet } from "@cosmjs/proto-signing";
 import { stringToPath } from "@cosmjs/crypto";
-import { getEnv } from "../config/env.js";
+import { getEnv, type Env } from "../config/env.js";
 import { prisma } from "../db/prisma.js";
 import { childLogger } from "../utils/logger.js";
 
 const log = childLogger({ service: "wallet" });
 
 const HD_PREFIX = "m/44'/60'/0'/0/";
+
+/**
+ * DEV-ONLY fallback mnemonic so local/testnet runs work without a real
+ * master mnemonic in .env. NEVER used on mainnet — generateUserWallet()
+ * refuses to fall back there. Funds derived from this mnemonic are
+ * publicly known and hold zero real value.
+ */
+const DEV_FALLBACK_MNEMONIC =
+  "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+function resolveMasterMnemonic(env: Env): string {
+  if (env.WALLET_MASTER_MNEMONIC) return env.WALLET_MASTER_MNEMONIC;
+
+  if (env.INJECTIVE_NETWORK === "mainnet") {
+    throw new Error(
+      "WALLET_MASTER_MNEMONIC not configured — refusing dev fallback on mainnet",
+    );
+  }
+
+  log.warn(
+    "WALLET_MASTER_MNEMONIC not set — using DEV-ONLY fallback mnemonic. " +
+      "Set a real mnemonic in .env before running anywhere users can reach.",
+  );
+  return DEV_FALLBACK_MNEMONIC;
+}
 
 let _nextIndex: number | null = null;
 
@@ -24,53 +49,49 @@ async function getNextWalletIndex(): Promise<number> {
   return idx;
 }
 
-function generateWalletId(): string {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let id = "W-";
-  for (let i = 0; i < 4; i++) id += chars[Math.floor(Math.random() * chars.length)];
-  id += "-";
-  for (let i = 0; i < 4; i++) id += chars[Math.floor(Math.random() * chars.length)];
-  return id;
-}
-
 export interface UserWallet {
-  walletId: string;
   injAddress: string;
   walletIndex: number;
 }
 
 export async function generateUserWallet(): Promise<UserWallet> {
   const env = getEnv();
-  if (!env.WALLET_MASTER_MNEMONIC) {
-    throw new Error("WALLET_MASTER_MNEMONIC not configured");
-  }
+  const mnemonic = resolveMasterMnemonic(env);
 
   const index = await getNextWalletIndex();
   const hdPath = stringToPath(`${HD_PREFIX}${index}`);
 
   const wallet = await DirectSecp256k1HdWallet.fromMnemonic(
-    env.WALLET_MASTER_MNEMONIC,
+    mnemonic,
     {
       prefix: "inj",
       hdPaths: [hdPath],
     },
   );
 
-  const [{ address }] = await wallet.getAccounts();
-  const walletId = generateWalletId();
+  // IMPORTANT: Injective addresses are ETHEREUM-style — bech32("inj",
+  // keccak256(uncompressedPubKey)[-20:]) — NOT the cosmos-style
+  // ripemd160(sha256(pubKey)) that cosmjs derives. A cosmjs-style address can
+  // receive funds but NO key can ever spend them (the chain binds the signer
+  // pubkey to the keccak-style account). So: derive the private key bytes via
+  // cosmjs (stable custody mapping), then take the address from sdk-ts.
+  const accounts = await (wallet as any).getAccountsWithPrivkeys();
+  const privHex = Buffer.from(accounts[0].privkey).toString("hex");
 
-  log.info({ walletIndex: index, address, walletId }, "Generated user wallet");
+  const sdk = await import("@injectivelabs/sdk-ts");
+  const address = sdk.PrivateKey.fromHex(privHex).toBech32();
 
-  return { walletId, injAddress: address, walletIndex: index };
+  log.info({ walletIndex: index, address }, "Generated user wallet");
+
+  return { injAddress: address, walletIndex: index };
 }
 
 export async function assignWalletToUser(
   userId: string,
 ): Promise<UserWallet> {
   const existing = await prisma.user.findUnique({ where: { id: userId } });
-  if (existing?.injAddress && existing?.walletId) {
+  if (existing?.injAddress) {
     return {
-      walletId: existing.walletId,
       injAddress: existing.injAddress,
       walletIndex: existing.walletIndex!,
     };
@@ -82,7 +103,6 @@ export async function assignWalletToUser(
     where: { id: userId },
     data: {
       injAddress: wallet.injAddress,
-      walletId: wallet.walletId,
       walletIndex: wallet.walletIndex,
     },
   });

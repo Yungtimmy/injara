@@ -8,6 +8,7 @@ import {
   notifySellComplete,
   notifyAdmin,
 } from "../services/notifications.js";
+import { completePayoutFromWebhook } from "./processors/payout-ngn.js";
 
 const log = childLogger({ worker: "outbox" });
 
@@ -23,9 +24,7 @@ const HANDLERS: Record<string, (job: any) => Promise<void>> = {
       data: { processedAt: new Date() },
     });
   },
-  "process-flw-transfer": async (job) => {
-    log.info({ jobId: job.id }, "Processing FLW transfer webhook");
-  },
+  "process-flw-transfer": processFlwTransfer,
   "process-flw-chargeback": async (job) => {
     log.info({ jobId: job.id }, "Processing FLW chargeback");
   },
@@ -51,6 +50,37 @@ const HANDLERS: Record<string, (job: any) => Promise<void>> = {
     if (order) await notifySellComplete(order as any);
   },
 };
+
+async function processFlwTransfer(job: any): Promise<void> {
+  log.info({ jobId: job.id }, "Processing FLW transfer webhook");
+
+  const event = await prisma.webhookEvent.findUnique({
+    where: { id: job.webhookEventId },
+  });
+  if (!event) {
+    log.warn({ jobId: job.id, webhookEventId: job.webhookEventId }, "Webhook event not found");
+    return;
+  }
+  const data = (event.payload as any)?.data;
+  const flwTransferId = data?.id != null ? String(data.id) : null;
+  const transferRef: string | undefined = data?.reference ?? data?.tx_ref;
+  const status: string = String(data?.status ?? "");
+
+  if (!transferRef) {
+    log.warn({ jobId: job.id, flwTransferId }, "Transfer webhook without reference; ignoring");
+  } else if (
+    status === "successful" ||
+    status === "failed" ||
+    status === "reversed"
+    // NB: intermediate statuses (NEW/PROCESSING) are ignored here; the payout
+    // poller path re-checks FLW by reference on every retry, so terminal
+    // states are eventually picked up even if this webhook was missed.
+  ) {
+    await completePayoutFromWebhook(transferRef, status, flwTransferId);
+  } else {
+    log.info({ jobId: job.id, status }, "Transfer webhook non-terminal status; ignoring");
+  }
+}
 
 export async function processOutboxJob(job: any): Promise<void> {
   const handler = HANDLERS[job.kind];

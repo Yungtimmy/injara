@@ -16,12 +16,11 @@ import { buyConversation } from "./conversations/buy.js";
 import { sellConversation } from "./conversations/sell.js";
 import { collectEmailConversation } from "./conversations/collect-email.js";
 import { manageBanksConversation } from "./conversations/manage-banks.js";
+import { withdrawConversation } from "./conversations/withdraw.js";
 import { mainMenu, adminMenu } from "./menus.js";
 import { handleCallbacks } from "./callbacks.js";
 import { isAdmin } from "./admin/utils.js";
 import { assignWalletToUser } from "../services/wallet.js";
-import { getBankBalance } from "../services/injective.js";
-import { injBaseToHuman } from "../domain/money.js";
 
 const log = childLogger({ module: "bot" });
 
@@ -96,6 +95,7 @@ export function createBot(): Bot<MyContext> {
   bot.use(createConversation(sellConversation as any, "sell") as any);
   bot.use(createConversation(collectEmailConversation as any, "collect-email") as any);
   bot.use(createConversation(manageBanksConversation as any, "manage-banks") as any);
+  bot.use(createConversation(withdrawConversation as any, "withdraw") as any);
 
   bot.command("start", async (ctx) => {
     log.info("Received /start from %s", ctx.from?.id);
@@ -108,9 +108,8 @@ export function createBot(): Bot<MyContext> {
         return;
       }
 
-      let wallet;
       try {
-        wallet = await assignWalletToUser(user.id);
+        await assignWalletToUser(user.id);
       } catch (err) {
         log.error({ err }, "Failed to generate wallet");
         await ctx.reply("Failed to generate wallet. Please contact support.", {
@@ -119,34 +118,8 @@ export function createBot(): Bot<MyContext> {
         return;
       }
 
-      let injBalanceHuman = "0";
-      let ngnBalanceHuman = "₦0.00";
-
-      try {
-        const injBalanceBase = await getBankBalance(wallet.injAddress);
-        injBalanceHuman = injBaseToHuman(injBalanceBase);
-      } catch {
-        log.warn({ address: wallet.injAddress }, "Failed to fetch INJ balance");
-      }
-
-      const welcomeMsg = [
-        "Welcome to Injara!",
-        "",
-        "<b>Wallet</b>",
-        `ID: <code>${wallet.walletId}</code>`,
-        `Address: <code>${wallet.injAddress}</code>`,
-        "",
-        "<b>Balances</b>",
-        `₦ Account: ${ngnBalanceHuman}`,
-        `INJ Balance: ${injBalanceHuman} INJ`,
-        "",
-        "You can now buy or sell INJ.",
-      ].join("\n");
-
-      await ctx.reply(welcomeMsg, {
-        parse_mode: "HTML",
-        reply_markup: mainMenu(),
-      });
+      const { sendWelcome } = await import("./welcome.js");
+      await sendWelcome(ctx);
       log.info("Replied to /start from %s", ctx.from?.id);
     } catch (err) {
       log.error({ err }, "Failed to reply to /start");
@@ -157,7 +130,37 @@ export function createBot(): Bot<MyContext> {
     await ctx.conversation.exit("buy");
     await ctx.conversation.exit("sell");
     await ctx.conversation.exit("collect-email");
-    await ctx.reply("Cancelled.", { reply_markup: mainMenu() });
+
+    if (!ctx.from) return;
+    const user = await prisma.user.findUnique({ where: { telegramId: String(ctx.from.id) } });
+    if (!user) {
+      await ctx.reply("Cancelled.", { reply_markup: mainMenu() });
+      return;
+    }
+
+    try {
+      const { findLatestOpenOrder, cancelOrder } = await import("../services/orders.js");
+      const open = await findLatestOpenOrder(user.id);
+      if (!open) {
+        await ctx.reply("You have no open order to cancel.", { reply_markup: mainMenu() });
+        return;
+      }
+      const result = await cancelOrder(open.id, user.id);
+      await ctx.reply(
+        `${result.message}\n\nOrder: ${open.publicId}`,
+        { reply_markup: mainMenu() },
+      );
+    } catch (err) {
+      const { friendlyOrderError } = await import("../services/orders.js");
+      log.error({ err }, "/cancel failed");
+      await ctx.reply(friendlyOrderError(err), { reply_markup: mainMenu() });
+    }
+  });
+
+  // /back (and the menu Back button) return to the welcome screen.
+  bot.command("back", async (ctx) => {
+    const { sendWelcome } = await import("./welcome.js");
+    await sendWelcome(ctx);
   });
 
   bot.command("admin", async (ctx) => {

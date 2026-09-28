@@ -18,6 +18,28 @@ export interface FlwPaymentLink {
   id: string;
 }
 
+/**
+ * Flutterwave's legacy hosted-pay config store corrupts when a customer name
+ * contains an astral-plane character (emoji / any code point above U+FFFF, sent
+ * as a UTF-16 surrogate pair). The checkout page then fetches the config and
+ * gets `{status:"error"}`, which it renders as "Whoops! This link has expired."
+ * — the link looks instantly dead even though it was just created. Strip
+ * anything outside the Basic Multilingual Plane (and any lone surrogate) so the
+ * name stays a well-formed BMP string. Returns undefined when nothing remains.
+ */
+export function sanitizeCustomerName(name?: string): string | undefined {
+  if (!name) return undefined;
+  const cleaned = [...name]
+    .filter((ch) => {
+      const cp = ch.codePointAt(0)!;
+      return cp <= 0xffff && !(cp >= 0xd800 && cp <= 0xdfff);
+    })
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 export async function createPaymentLink(args: {
   txRef: string;
   amount: string;
@@ -34,7 +56,10 @@ export async function createPaymentLink(args: {
     currency: args.currency ?? "NGN",
     redirect_url: args.redirectUrl,
     payment_options: "card,banktransfer,ussd,account",
-    customer: args.customer,
+    customer: {
+      ...args.customer,
+      name: sanitizeCustomerName(args.customer.name),
+    },
     customizations: args.customizations,
     meta: args.meta ?? {},
     configurations: {
@@ -135,6 +160,50 @@ export async function resolveAccount(
   }
 
   return data;
+}
+
+/**
+ * Live NGN wallet balance from Flutterwave, in kobo.
+ * Current live API returns `available_balance` / `ledger_balance` in the
+ * major unit (naira); some docs/versions use `balance`. Uses the AVAILABLE
+ * balance (spendable now) since it backs payouts. Multiply by 100 for kobo.
+ */
+export async function getNgnBalanceKobo(): Promise<bigint> {
+  const response = await fetch(`${FLW_BASE}/balances/NGN`, {
+    headers: headers(),
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  const text = await response.text();
+  let data: {
+    status: string;
+    message?: string;
+    data?: { available_balance?: number | string; ledger_balance?: number | string; balance?: number | string; currency?: string };
+  };
+  try {
+    data = JSON.parse(text);
+  } catch {
+    log.error({ status: response.status, body: text.slice(0, 200) }, "FLW get balance: non-JSON response");
+    throw new Error(`FLW API error: ${response.status} - ${text.slice(0, 200)}`);
+  }
+
+  if (!response.ok || data.status !== "success") {
+    log.error({ status: response.status, data }, "FLW get balance failed");
+    throw new Error(data.message || `FLW get balance failed: ${response.status}`);
+  }
+
+  const raw = data.data?.available_balance ?? data.data?.balance;
+  if (raw === undefined) {
+    log.error({ data: data.data }, "FLW balance response missing balance field");
+    throw new Error("FLW balance response missing balance field");
+  }
+
+  const balanceNgn = Number(raw);
+  if (!Number.isFinite(balanceNgn) || balanceNgn < 0) {
+    throw new Error(`FLW returned invalid NGN balance: ${raw}`);
+  }
+  // FLW reports naira (may carry decimals); floor to whole kobo.
+  return BigInt(Math.floor(balanceNgn * 100));
 }
 
 export interface FlwBank {

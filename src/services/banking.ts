@@ -89,31 +89,59 @@ export async function resolveBankAccount(
   accountNumber: string,
   bankName?: string,
 ): Promise<ResolvedAccount> {
+  const env = getEnv();
+
+  // ── Sandbox mock ─────────────────────────────────────────
+  // Flutterwave's sandbox never touches the real NIBSS network and only
+  // resolves a fixed set of test account numbers, so real accounts always
+  // come back "invalid account". In sandbox, synthesize a deterministic
+  // account name for any 10-digit number so the add-bank flow is testable.
+  // The stored bank code is whatever FLW accepted here; real payouts still
+  // require live keys and will validate the account for real.
+  if (env.FLW_ENV === "sandbox") {
+    log.warn(
+      { bankCode, bankName, accountNumber },
+      "FLW_ENV=sandbox — mocking account resolve (sandbox cannot verify real accounts)",
+    );
+    const banks = await listBanksNG();
+    const bank = banks.find((b) => b.code === bankCode);
+    return {
+      bankCode,
+      bankName: bank?.name ?? bankName ?? "Unknown",
+      accountNumber,
+      accountName: `SANDBOX USER ${accountNumber.slice(-4)}`,
+    };
+  }
+
   const { resolveAccount: flwResolveAccount } = await import("./flutterwave.js");
   const nibssCode = bankName ? getNibssCode(bankName, bankCode) : bankCode;
   log.debug({ bankCode, nibssCode, bankName, accountNumber }, "Resolving bank account with Flutterwave");
 
   let result;
+  let acceptedCode = nibssCode;
   try {
     result = await flwResolveAccount(nibssCode, accountNumber);
   } catch (err) {
     // If the mapped/list code was rejected, fall back to the raw code once.
+    // IMPORTANT: the code FLW actually ACCEPTED is the one payouts must
+    // reuse — never store the code FLW rejected.
     if (nibssCode !== bankCode) {
       log.warn(
         { err, nibssCode, bankCode, bankName, accountNumber },
         "Resolve failed with mapped code, retrying with original FLW code",
       );
       result = await flwResolveAccount(bankCode, accountNumber);
+      acceptedCode = bankCode;
     } else {
       throw err;
     }
   }
 
   const banks = await listBanksNG();
-  const bank = banks.find((b) => b.code === bankCode);
+  const bank = banks.find((b) => b.code === acceptedCode);
 
   return {
-    bankCode: nibssCode,
+    bankCode: acceptedCode,
     bankName: bank?.name ?? bankName ?? "Unknown",
     accountNumber: result.data.account_number,
     accountName: result.data.account_name,

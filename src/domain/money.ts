@@ -74,41 +74,55 @@ export function sellPayoutKobo(
   return { gross, fee, payout };
 }
 
+/**
+ * NGN a SELL order pays the user: gross (ngnAmountKobo) minus the platform fee
+ * and the Flutterwave transfer fee. Mirrors `sellPayoutKobo` for callers that
+ * only have a persisted order row. For SELL, ngnAmountKobo is the gross value.
+ */
+export function sellPayoutFromOrder(
+  order: { ngnAmountKobo: bigint | string; feeKobo: bigint | string },
+  flwFeeKobo: NgnKobo,
+): NgnKobo {
+  return BigInt(order.ngnAmountKobo) - BigInt(order.feeKobo) - flwFeeKobo;
+}
+
 export function flwAmountToKobo(amount: string | number): NgnKobo {
   const s = typeof amount === "number" ? new Decimal(amount).toFixed(2) : amount;
   return ngnHumanToKobo(s);
 }
 
 /**
- * What the customer was charged for a BUY order: gross + platform fee.
- * The payment link is created for this amount, so FLW's `amount`/`charged_amount`
- * must be compared against it — NOT against the gross stored on the order.
- */
-export function buyTotalKobo(
-  order: { ngnAmountKobo: bigint | string; feeKobo: bigint | string },
-): NgnKobo {
-  return BigInt(order.ngnAmountKobo) + BigInt(order.feeKobo);
-}
-
-/**
  * Authoritative check that a FLW verification result is a successful,
- * exact-amount NGN charge for the given BUY order.
- * Accepts either `amount` or `charged_amount` (they can differ for
- * partial-charge instruments); the tx_ref must match exactly.
+ * exact-amount NGN charge for the given BUY order (design K20).
+ *
+ * For a BUY order `order.ngnAmountKobo` is the total NGN charged to the
+ * customer (gross + platform fee) and is the same value passed to Flutterwave
+ * as `amount`.
+ *
+ * Only `data.amount` — the requested amount — is compared. `charged_amount` is
+ * deliberately NOT consulted: it can include fees paid by the customer and must
+ * never gate fulfillment. The tx_ref must match exactly.
  */
 export function isSuccessfulBuyCharge(
-  verify: { data?: { status?: string; currency?: string; tx_ref?: string; amount?: string | number; charged_amount?: string | number } | null } | null | undefined,
-  order: { paymentReference: string | null; ngnAmountKobo: bigint | string; feeKobo: bigint | string },
+  verify: {
+    data?: {
+      status?: string;
+      currency?: string;
+      tx_ref?: string;
+      amount?: string | number;
+      charged_amount?: string | number;
+    } | null;
+  } | null | undefined,
+  order: { paymentReference: string | null; ngnAmountKobo: bigint | string },
 ): boolean {
   const d = verify?.data;
   if (!d) return false;
   if (d.status !== "successful") return false;
   if (d.currency !== "NGN") return false;
   if (d.tx_ref !== order.paymentReference) return false;
+  if (d.amount === undefined || d.amount === null) return false;
 
-  const total = buyTotalKobo(order);
-  const candidates: (string | number | undefined)[] = [d.charged_amount, d.amount];
-  return candidates.some((a) => a !== undefined && flwAmountToKobo(a) === total);
+  return flwAmountToKobo(d.amount) === BigInt(order.ngnAmountKobo);
 }
 
 export function parseInjBase(s: string): bigint {
@@ -129,6 +143,23 @@ export function subBase(a: InjBase, b: InjBase): InjBase {
 export function cmpBase(a: InjBase, b: InjBase): number {
   const d = parseInjBase(a) - parseInjBase(b);
   return d < 0n ? -1 : d > 0n ? 1 : 0;
+}
+
+/**
+ * Spendable treasury INJ: on-chain minus reserved minus the gas buffer, floored
+ * at zero. Unlike a raw `subBase` chain this never throws, so a fresh or
+ * underfunded treasury reports 0 available instead of crashing the caller.
+ */
+export function availableInjBase(
+  onchainBase: InjBase,
+  reservedBase: InjBase,
+  gasBufferBase: InjBase,
+): InjBase {
+  const available =
+    parseInjBase(onchainBase) -
+    parseInjBase(reservedBase) -
+    parseInjBase(gasBufferBase);
+  return available > 0n ? available.toString() : "0";
 }
 
 export function mulBase(a: InjBase, b: InjBase): InjBase {

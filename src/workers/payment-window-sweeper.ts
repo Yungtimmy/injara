@@ -2,7 +2,7 @@ import { prisma } from "../db/prisma.js";
 import { getEnv } from "../config/env.js";
 import { childLogger } from "../utils/logger.js";
 import { postTx } from "../services/ledger.js";
-import { isSuccessfulBuyCharge, buyTotalKobo } from "../domain/money.js";
+import { isSuccessfulBuyCharge } from "../domain/money.js";
 
 const log = childLogger({ worker: "payment-window-sweeper" });
 
@@ -62,18 +62,20 @@ async function processOrder(order: any, env: any): Promise<void> {
 
       // Same NGN capture postings the webhook processor makes, so the books
       // record the inflow + fee revenue even when the webhook was missed.
+      // ngnAmountKobo is the full charge; the gross INJ value goes to clearing.
+      const grossKobo = BigInt(order.ngnAmountKobo) - BigInt(order.feeKobo);
       const bookTxId = `buy_ngn_captured:${order.id}`;
       await postTx(tx, bookTxId, order.id, [
         {
           account: "TREASURY_NGN_FLW",
           asset: "NGN",
-          amountBase: order.ngnAmountKobo.toString(),
+          amountBase: grossKobo.toString(),
           direction: "debit",
         },
         {
           account: "USER_CLEARING_NGN",
           asset: "NGN",
-          amountBase: order.ngnAmountKobo.toString(),
+          amountBase: grossKobo.toString(),
           direction: "credit",
         },
         {

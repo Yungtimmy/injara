@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { OrderStatus } from "@prisma/client";
 import {
   generatePublicId,
   generatePaymentReference,
@@ -9,7 +11,8 @@ import {
   buyPayableKobo,
   sellPayoutKobo,
   koboToNgnString,
-  cmpBase,
+  addBase,
+  sellPayoutFromOrder,
   type NgnKobo,
 } from "../domain/money.js";
 import { getSpot } from "./pricing.js";
@@ -19,10 +22,13 @@ import {
   NgnInventoryUnknownError,
 } from "./treasury.js";
 import { postTx } from "./ledger.js";
-import { createPaymentLink } from "./flutterwave.js";
+import { createPaymentLink, verifyByReference } from "./flutterwave.js";
 import { getEnv } from "../config/env.js";
-import { FLW_PAYOUT_FEE_KOBO } from "../config/constants.js";
+import { FLW_PAYOUT_FEE_KOBO, MIN_INJ, MAX_INJ } from "../config/constants.js";
 import { prisma } from "../db/prisma.js";
+import { childLogger } from "../utils/logger.js";
+
+const log = childLogger({ service: "orders" });
 
 export class OrderError extends Error {
   constructor(
@@ -34,14 +40,274 @@ export class OrderError extends Error {
   }
 }
 
+/** Statuses that count as an "open" order for the one-open-order-per-user rule.
+ *  Keep in sync with the partial unique indexes orders_one_open_{buy,sell}_per_user. */
+const OPEN_BUY_STATUSES: OrderStatus[] = [
+  "QUOTED",
+  "AWAITING_PAYMENT",
+  "PAYMENT_RECEIVED",
+  "PAYMENT_CONFIRMED",
+  "TREASURY_SENDING",
+  "SEND_FAILED",
+  "MANUAL_REVIEW",
+];
+const OPEN_SELL_STATUSES: OrderStatus[] = [
+  "QUOTED",
+  "AWAITING_DEPOSIT",
+  "DEPOSIT_DETECTED",
+  "DEPOSIT_CONFIRMED",
+  "PAYOUT_PENDING",
+  "PAYOUT_PROCESSING",
+  "PAYOUT_FAILED",
+  "DEPOSIT_MISMATCH",
+  "MANUAL_REVIEW",
+];
+
+const P2002 = "P2002"; // Prisma unique-constraint violation
+
+/**
+ * Pre-check the one-open-order-per-user rule so the user gets a friendly
+ * message instead of a raw Prisma P2002 dump from the partial unique indexes
+ * (which only surface AFTER the insert). The index still guards races; this
+ * just makes the common case readable.
+ */
+export async function assertNoOpenOrder(
+  tx: {
+    order: {
+      findFirst: (args: any) => Promise<any>;
+    };
+  },
+  userId: string,
+  orderType: "BUY" | "SELL",
+): Promise<void> {
+  const existing = await tx.order.findFirst({
+    where: {
+      userId,
+      orderType,
+      status: {
+        in: orderType === "BUY" ? OPEN_BUY_STATUSES : OPEN_SELL_STATUSES,
+      },
+    },
+    orderBy: { createdAt: "desc" },
+    select: { publicId: true },
+  });
+  if (existing) {
+    throw new OrderError(
+      `You already have an open ${orderType.toLowerCase()} order (${existing.publicId}). Complete, cancel, or let it expire before starting a new one.`,
+      "OPEN_ORDER",
+    );
+  }
+}
+
+/** Human-readable copy for known order errors; falls back to the raw message. */
+const FRIENDLY_ORDER_ERRORS: Record<string, string> = {
+  OPEN_ORDER:
+    "You already have an open order. Finish it, send /cancel to cancel it, or let it expire before starting a new one.",
+  INSUFFICIENT_TREASURY:
+    "We don't have enough INJ in inventory right now. Please try a smaller amount or check back soon.",
+  INSUFFICIENT_NGN:
+    "We don't have enough NGN inventory right now. Please try again later.",
+  NGN_UNKNOWN:
+    "Our NGN balance is temporarily unavailable. Please try again in a minute.",
+  EXCEEDS_MAX: "That amount is above the per-order limit.",
+  BELOW_MIN: `Minimum order is ${MIN_INJ} INJ.`,
+  ABOVE_MAX: `Maximum order is ${MAX_INJ} INJ.`,
+  DAILY_LIMIT: "You've reached your daily NGN limit.",
+  BUY_DISABLED: "Buying is temporarily disabled. Please check back soon.",
+  SELL_DISABLED: "Selling is temporarily disabled. Please check back soon.",
+  QUOTE_EXPIRED: "That quote expired. Please start a new order.",
+};
+
+/**
+ * Enforce the per-order minimum (and MAX_INJ cap) in base units, so every
+ * entry point (bot conversations, admin commands, future APIs) gets the same
+ * validation and the same friendly error mapping.
+ */
+function assertAmountBounds(injHuman: string): void {
+  const amountBase = BigInt(injHumanToBase(injHuman));
+  const minBase = BigInt(injHumanToBase(MIN_INJ));
+  if (amountBase < minBase) {
+    throw new OrderError(
+      `Minimum order is ${MIN_INJ} INJ`,
+      "BELOW_MIN",
+    );
+  }
+  const maxBase = BigInt(injHumanToBase(MAX_INJ));
+  if (amountBase > maxBase) {
+    throw new OrderError(
+      `Maximum order is ${MAX_INJ} INJ`,
+      "ABOVE_MAX",
+    );
+  }
+}
+
+export function friendlyOrderError(err: unknown): string {
+  // NOTE: grammY conversations re-throw errors escaped from
+  // `conversation.external()` as RECONSTRUCTED plain Error objects — the
+  // OrderError class identity is lost, so we can't rely on instanceof.
+  // Match on the machine-readable code first, then on known messages.
+  const code = (err as { code?: string } | null)?.code;
+  if (code && FRIENDLY_ORDER_ERRORS[code]) {
+    return FRIENDLY_ORDER_ERRORS[code]!;
+  }
+  if (err instanceof OrderError) {
+    return FRIENDLY_ORDER_ERRORS[err.code] ?? err.message;
+  }
+  const msg = (err as Error | null)?.message ?? "";
+  if (msg.includes("already have an open")) {
+    return FRIENDLY_ORDER_ERRORS.OPEN_ORDER!;
+  }
+  if (msg.includes("Insufficient treasury")) {
+    return FRIENDLY_ORDER_ERRORS.INSUFFICIENT_TREASURY!;
+  }
+  return "Something went wrong. Please try again.";
+}
+
+/** The user's most recent order that still counts as open (either type). */
+export async function findLatestOpenOrder(userId: string) {
+  return prisma.order.findFirst({
+    where: {
+      userId,
+      OR: [
+        { orderType: "BUY", status: { in: OPEN_BUY_STATUSES } },
+        { orderType: "SELL", status: { in: OPEN_SELL_STATUSES } },
+      ],
+    },
+    orderBy: { createdAt: "desc" },
+  });
+}
+
+/**
+ * User-initiated cancellation. Releases whatever the order still holds:
+ * BUY AWAITING_PAYMENT → INJ reservation + FLW link; SELL QUOTED/AWAITING_DEPOSIT
+ * → NGN reservation. Terminal/in-flight processing orders cannot be cancelled.
+ */
+export async function cancelOrder(
+  orderId: string,
+  userId: string,
+): Promise<{ cancelled: boolean; message: string }> {
+  const order = await prisma.order.findUnique({ where: { id: orderId } });
+  if (!order || order.userId !== userId) {
+    throw new OrderError("Order not found", "NOT_FOUND");
+  }
+
+  if (["CANCELLED", "EXPIRED", "COMPLETED", "REFUNDED"].includes(order.status)) {
+    return { cancelled: false, message: "That order is already closed." };
+  }
+
+  if (order.orderType === "BUY") {
+    if (order.status === "QUOTED") {
+      const claimed = await prisma.order.updateMany({
+        where: { id: order.id, status: "QUOTED" },
+        data: { status: "CANCELLED", cancelledAt: new Date() },
+      });
+      if (claimed.count === 0) {
+        throw new OrderError("Order state changed, try again.", "INVALID_STATUS");
+      }
+      return { cancelled: true, message: "Order cancelled. Nothing was reserved." };
+    }
+
+    if (order.status === "AWAITING_PAYMENT") {
+      await prisma.$transaction(async (tx) => {
+        // Same lock ordering as the payment-window sweeper.
+        await tx.$executeRaw`SELECT id FROM treasury WHERE id = 1 FOR UPDATE`;
+
+        const claimed = await tx.order.updateMany({
+          where: { id: order.id, status: "AWAITING_PAYMENT" },
+          data: { status: "CANCELLED", cancelledAt: new Date() },
+        });
+        if (claimed.count === 0) {
+          throw new OrderError(
+            "Payment was already detected for this order — it can no longer be cancelled.",
+            "INVALID_STATUS",
+          );
+        }
+
+        await postTx(
+          tx,
+          `buy_unreserve:${order.id}:cancel`,
+          order.id,
+          [
+            { account: "TREASURY_INJ", asset: "INJ", amountBase: order.injAmountBase, direction: "debit" },
+            { account: "TREASURY_INJ_RESERVED", asset: "INJ", amountBase: order.injAmountBase, direction: "credit" },
+          ],
+          "unreserve",
+        );
+
+        const treasury = await tx.treasuryState.findUnique({ where: { id: 1 } });
+        if (treasury) {
+          const current = BigInt(treasury.reservedInjBase);
+          const amount = BigInt(order.injAmountBase);
+          await tx.treasuryState.update({
+            where: { id: 1 },
+            data: { reservedInjBase: (current > amount ? current - amount : 0n).toString() },
+          });
+        }
+      });
+
+      // Best-effort: kill the checkout link so it can't be paid after cancel.
+      if (order.paymentLink) {
+        const { disablePaymentLink } = await import("./flutterwave.js");
+        await disablePaymentLink(order.paymentLink).catch(() => {});
+      }
+      return {
+        cancelled: true,
+        message: "Order cancelled and your reserved INJ was released.",
+      };
+    }
+
+    throw new OrderError(
+      "This order is already being processed and can no longer be cancelled.",
+      "INVALID_STATUS",
+    );
+  }
+
+  // SELL
+  if (order.status === "QUOTED" || order.status === "AWAITING_DEPOSIT") {
+    const payout = sellPayoutFromOrder(order, FLW_PAYOUT_FEE_KOBO);
+    const release = payout + FLW_PAYOUT_FEE_KOBO;
+    await prisma.$transaction(async (tx) => {
+      const claimed = await tx.order.updateMany({
+        where: { id: order.id, status: { in: ["QUOTED", "AWAITING_DEPOSIT"] } },
+        data: { status: "CANCELLED", cancelledAt: new Date() },
+      });
+      if (claimed.count === 0) {
+        throw new OrderError("Order state changed, try again.", "INVALID_STATUS");
+      }
+      const treasury = await tx.treasuryState.findUnique({ where: { id: 1 } });
+      if (treasury) {
+        const current = treasury.reservedNgnKobo;
+        await tx.treasuryState.update({
+          where: { id: 1 },
+          data: { reservedNgnKobo: current > release ? current - release : 0n },
+        });
+      }
+    });
+    return {
+      cancelled: true,
+      message:
+        order.status === "AWAITING_DEPOSIT"
+          ? "Order cancelled and NGN released. If you already sent the INJ deposit, contact support."
+          : "Order cancelled and NGN released.",
+    };
+  }
+
+  throw new OrderError(
+    "This order can no longer be cancelled.",
+    "INVALID_STATUS",
+  );
+}
+
 export interface OrderView {
   orderId: string;
   publicId: string;
   orderType: "BUY" | "SELL";
   status: string;
   injAmountBase: string;
+  /** Mirrors the stored `order.ngnAmountKobo`: BUY = total charged (gross + fee); SELL = gross INJ value. */
   ngnAmountKobo: string;
   feeKobo: string;
+  /** Effective customer-facing total: BUY = ngnAmountKobo; SELL = ngnAmountKobo - feeKobo. */
   payableKobo: string;
   quoteExpiresAt: Date;
   paymentLink?: string;
@@ -59,6 +325,7 @@ export async function createBuyQuote(
   const price = await getSpot();
   const snapshot = price;
   const injAmountBase = injHumanToBase(injHuman);
+  assertAmountBounds(injHuman);
 
   const { ok, available } = await canBuyInj(injAmountBase);
   if (!ok) {
@@ -104,6 +371,8 @@ export async function createBuyQuote(
   const quoteExpiresAt = new Date(Date.now() + env.QUOTE_TTL_SEC * 1000);
 
   const order = await prisma.$transaction(async (tx) => {
+    await assertNoOpenOrder(tx, userId, "BUY");
+
     const o = await tx.order.create({
       data: {
         publicId,
@@ -111,7 +380,9 @@ export async function createBuyQuote(
         userId,
         status: "QUOTED",
         injAmountBase,
-        ngnAmountKobo: gross,
+        // K20: for a BUY order ngnAmountKobo is the full customer charge
+        // (gross + fee) — the exact amount sent to Flutterwave.
+        ngnAmountKobo: payable,
         feeKobo: fee,
         injAddress: user.injAddress ?? "",
         quoteExpiresAt,
@@ -136,6 +407,16 @@ export async function createBuyQuote(
     });
 
     return o;
+  }).catch((err: any) => {
+    // Backstop for the race the partial unique index guards: two concurrent
+    // quotes pass the pre-check, one insert wins, the loser gets P2002.
+    if (err?.code === P2002) {
+      throw new OrderError(
+        "You already have an open buy order. Complete, cancel, or let it expire before starting a new one.",
+        "OPEN_ORDER",
+      );
+    }
+    throw err;
   });
 
   return {
@@ -144,7 +425,7 @@ export async function createBuyQuote(
     orderType: "BUY",
     status: "QUOTED",
     injAmountBase,
-    ngnAmountKobo: gross.toString(),
+    ngnAmountKobo: payable.toString(),
     feeKobo: fee.toString(),
     payableKobo: payable.toString(),
     quoteExpiresAt,
@@ -172,7 +453,8 @@ export async function acceptBuyQuote(orderId: string): Promise<{
 
   const paymentReference = generatePaymentReference(order.publicId);
   const injAmountBase = order.injAmountBase;
-  const payable = order.ngnAmountKobo + order.feeKobo;
+  // ngnAmountKobo already includes the platform fee for a BUY order.
+  const payable = order.ngnAmountKobo;
   const paymentWindowEndsAt = new Date(
     Date.now() + env.PAYMENT_WINDOW_SEC * 1000,
   );
@@ -210,12 +492,18 @@ export async function acceptBuyQuote(orderId: string): Promise<{
       throw new OrderError("Order is not in QUOTED status", "INVALID_STATUS");
     }
 
+    // reserved_inj_base is a text column (INJ base units overflow BIGINT),
+    // so the new value is computed in Node and written as a decimal string.
+    // Prisma `increment` cannot be used on a String column.
     await tx.treasuryState.update({
       where: { id: 1 },
-      data: { reservedInjBase: { increment: BigInt(injAmountBase) } },
+      data: { reservedInjBase: addBase(treasury.reservedInjBase, injAmountBase) },
     });
 
-    const bookTxId = `buy_reserve:${order.id}`;
+    // `{event}:{orderId}:{seq}` — a rollback to QUOTED lets the same order be
+    // reserved again, so the book-tx id must be unique per cycle (ledger
+    // idempotency_key is UNIQUE and would otherwise collide on the retry).
+    const bookTxId = `buy_reserve:${order.id}:${randomUUID()}`;
     await postTx(tx, bookTxId, order.id, [
       {
         account: "TREASURY_INJ_RESERVED",
@@ -234,21 +522,51 @@ export async function acceptBuyQuote(orderId: string): Promise<{
 
   const amountStr = koboToNgnString(payable);
 
-  const flwResult = await createPaymentLink({
-    txRef: paymentReference,
-    amount: amountStr,
-    redirectUrl: `${env.PUBLIC_BASE_URL}/payments/callback`,
-    customer: {
-      email: order.user.email ?? "user@injara.app",
-      name: order.user.firstName ?? order.user.username ?? "User",
-    },
-    customizations: {
-      title: "Injara",
-      description: `Buy ${injBaseToHuman(injAmountBase)} INJ - ${order.publicId}`,
-    },
-    meta: { order_public_id: order.publicId },
-    sessionDuration: 45,
-  });
+  let flwResult: Awaited<ReturnType<typeof createPaymentLink>>;
+  try {
+    flwResult = await createPaymentLink({
+      txRef: paymentReference,
+      amount: amountStr,
+      redirectUrl: `${env.PUBLIC_BASE_URL}/payments/callback`,
+      customer: {
+        email: order.user.email ?? "user@injara.app",
+        name: order.user.firstName ?? order.user.username ?? "User",
+      },
+      customizations: {
+        title: "Injara",
+        description: `Buy ${injBaseToHuman(injAmountBase)} INJ - ${order.publicId}`,
+      },
+      meta: { order_public_id: order.publicId },
+      sessionDuration: 45,
+    });
+  } catch (err) {
+    // K35: the INJ reservation was committed before this fallible network call.
+    // Without compensation a provider outage strands treasury inventory in
+    // AWAITING_PAYMENT for the full 45-minute payment window.
+    log.error(
+      { err, orderId, publicId: order.publicId },
+      "FLW payment link creation failed; running buy-confirm compensation",
+    );
+
+    await bestEffortVerifyFlwReference(paymentReference);
+
+    const { reverted, revertedTo } = await compensateFailedBuyLink(order);
+    if (!reverted) {
+      // A webhook or sweeper already advanced the order out of AWAITING_PAYMENT.
+      // Do not unreserve here — that actor owns the reservation now.
+      throw new OrderError(
+        "Payment provider is unavailable, but this order is already being processed. Check your order status.",
+        "FLW_LINK_FAILED",
+      );
+    }
+
+    throw new OrderError(
+      revertedTo === "QUOTED"
+        ? "Payment provider is unavailable. Your INJ reservation was released — please confirm the quote again."
+        : "Payment provider is unavailable and the quote has expired. No INJ remains reserved.",
+      "FLW_LINK_FAILED",
+    );
+  }
 
   await prisma.order.update({
     where: { id: orderId },
@@ -256,6 +574,104 @@ export async function acceptBuyQuote(orderId: string): Promise<{
   });
 
   return { paymentLink: flwResult.link, paymentWindowEndsAt };
+}
+
+/**
+ * Release an INJ reservation taken by a failed buy-confirm and roll the order
+ * back to QUOTED when the quote lock is still valid, otherwise CANCELLED.
+ * The status CAS guarantees a concurrently-confirmed payment is never
+ * double-unreserved, and the unreserve posting + counter decrement commit
+ * atomically so the ledger and `reserved_inj_base` stay in step.
+ */
+async function compensateFailedBuyLink(order: {
+  id: string;
+  injAmountBase: string;
+  quoteExpiresAt: Date;
+}): Promise<{ reverted: boolean; revertedTo: "QUOTED" | "CANCELLED" | null }> {
+  const revertTo: "QUOTED" | "CANCELLED" =
+    new Date() < order.quoteExpiresAt ? "QUOTED" : "CANCELLED";
+
+  return prisma.$transaction(async (tx) => {
+    // Same lock ordering as acceptBuyQuote and payment-window-sweeper so the
+    // reservation counter is never mutated concurrently.
+    await tx.$executeRaw`SELECT id FROM treasury WHERE id = 1 FOR UPDATE`;
+
+    const claimed = await tx.order.updateMany({
+      where: { id: order.id, status: "AWAITING_PAYMENT" },
+      data: {
+        status: revertTo,
+        paymentReference: null,
+        paymentWindowEndsAt: null,
+        awaitingPaymentAt: null,
+      },
+    });
+
+    if (claimed.count === 0) {
+      return { reverted: false as const, revertedTo: null };
+    }
+
+    const bookTxId = `buy_unreserve:${order.id}:${randomUUID()}`;
+    await postTx(
+      tx,
+      bookTxId,
+      order.id,
+      [
+        {
+          account: "TREASURY_INJ",
+          asset: "INJ",
+          amountBase: order.injAmountBase,
+          direction: "debit",
+        },
+        {
+          account: "TREASURY_INJ_RESERVED",
+          asset: "INJ",
+          amountBase: order.injAmountBase,
+          direction: "credit",
+        },
+      ],
+      "unreserve",
+    );
+
+    const treasury = await tx.treasuryState.findUnique({ where: { id: 1 } });
+    if (treasury) {
+      const currentReserved = BigInt(treasury.reservedInjBase);
+      const amount = BigInt(order.injAmountBase);
+      if (currentReserved < amount) {
+        log.warn(
+          {
+            orderId: order.id,
+            reserved: currentReserved.toString(),
+            amount: amount.toString(),
+          },
+          "reservedInjBase below expected value during compensation; clamping to zero",
+        );
+      }
+      const newReserved = currentReserved > amount ? currentReserved - amount : 0n;
+      await tx.treasuryState.update({
+        where: { id: 1 },
+        data: { reservedInjBase: newReserved.toString() },
+      });
+    }
+
+    return { reverted: true as const, revertedTo: revertTo };
+  });
+}
+
+/**
+ * K35 best-effort: a create-link request that timed out may still have reached
+ * Flutterwave, so verify the tx_ref for observability before releasing. A
+ * verification failure must never block compensation.
+ */
+async function bestEffortVerifyFlwReference(txRef: string): Promise<void> {
+  try {
+    const verify = await verifyByReference(txRef);
+    log.info(
+      { txRef, status: verify?.data?.status },
+      "FLW verify-by-reference after payment-link failure",
+    );
+  } catch (err) {
+    log.warn({ err, txRef }, "FLW verify-by-reference failed during compensation");
+  }
 }
 
 export async function createSellQuote(
@@ -269,6 +685,7 @@ export async function createSellQuote(
   const price = await getSpot();
   const snapshot = price;
   const injAmountBase = injHumanToBase(injHuman);
+  assertAmountBounds(injHuman);
 
   let availableNgn: NgnKobo;
   try {
@@ -301,6 +718,8 @@ export async function createSellQuote(
   const quoteExpiresAt = new Date(Date.now() + env.QUOTE_TTL_SEC * 1000);
 
   const order = await prisma.$transaction(async (tx) => {
+    await assertNoOpenOrder(tx, userId, "SELL");
+
     await tx.treasuryState.update({
       where: { id: 1 },
       data: {
@@ -343,6 +762,16 @@ export async function createSellQuote(
     });
 
     return o;
+  }).catch((err: any) => {
+    // The transaction rolled back, so the NGN reservation above was undone;
+    // map the unique-index race to a friendly error.
+    if (err?.code === P2002) {
+      throw new OrderError(
+        "You already have an open sell order. Complete, cancel, or let it expire before starting a new one.",
+        "OPEN_ORDER",
+      );
+    }
+    throw err;
   });
 
   return {
@@ -404,8 +833,8 @@ export async function getOrder(
 
   const payable =
     order.orderType === "BUY"
-      ? order.ngnAmountKobo + order.feeKobo
-      : order.ngnAmountKobo - order.feeKobo;
+      ? order.ngnAmountKobo
+      : sellPayoutFromOrder(order, FLW_PAYOUT_FEE_KOBO);
 
   return {
     orderId: order.id,
@@ -440,7 +869,10 @@ export async function getUserOrders(
     injAmountBase: o.injAmountBase,
     ngnAmountKobo: o.ngnAmountKobo.toString(),
     feeKobo: o.feeKobo.toString(),
-    payableKobo: (o.ngnAmountKobo + o.feeKobo).toString(),
+    payableKobo:
+      o.orderType === "BUY"
+        ? o.ngnAmountKobo.toString()
+        : sellPayoutFromOrder(o, FLW_PAYOUT_FEE_KOBO).toString(),
     quoteExpiresAt: o.quoteExpiresAt,
     paymentLink: o.paymentLink ?? undefined,
     depositMemo: o.depositMemo ?? undefined,

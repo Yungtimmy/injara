@@ -1,7 +1,8 @@
 import { prisma } from "../../db/prisma.js";
 import { initiateTransfer, getTransferByReference } from "../../services/flutterwave.js";
 import { decryptAccountNumber } from "../../services/banking.js";
-import { koboToNgnString } from "../../domain/money.js";
+import { koboToNgnString, sellPayoutFromOrder } from "../../domain/money.js";
+import { FLW_PAYOUT_FEE_KOBO } from "../../config/constants.js";
 import { postTx } from "../../services/ledger.js";
 import { childLogger } from "../../utils/logger.js";
 
@@ -15,7 +16,17 @@ export async function processPayoutNgn(job: any): Promise<void> {
     include: { user: true },
   });
 
-  if (order.status !== "DEPOSIT_CONFIRMED" && order.status !== "PAYOUT_PENDING") {
+  // PAYOUT_PROCESSING means a previous attempt got as far as setting the
+  // status but the transfer initiation itself failed (e.g. FLW transfers
+  // temporarily disabled). The payout row already exists in that case, so
+  // retrying is safe and required — otherwise the stuck order can never
+  // resume because the job gets marked processed without doing anything.
+  const payoutReadyStatuses = [
+    "DEPOSIT_CONFIRMED",
+    "PAYOUT_PENDING",
+    "PAYOUT_PROCESSING",
+  ];
+  if (!payoutReadyStatuses.includes(order.status)) {
     log.info({ orderId, status: order.status }, "Order not ready for payout");
     return;
   }
@@ -33,7 +44,8 @@ export async function processPayoutNgn(job: any): Promise<void> {
         orderId,
         flutterwaveReference: reference,
         status: "PENDING",
-        amountKobo: order.ngnAmountKobo - order.feeKobo,
+        // The user receives gross - platform fee - FLW transfer fee.
+        amountKobo: sellPayoutFromOrder(order, FLW_PAYOUT_FEE_KOBO),
         accountBank: bankAccount.bankCode,
         accountNumberCipher: bankAccount.accountNumberCipher,
         accountNumberIv: bankAccount.accountNumberIv,
@@ -110,6 +122,64 @@ export async function processPayoutNgn(job: any): Promise<void> {
   }
 }
 
+// Webhook-driven completion path: called by the outbox processor when FLW
+// sends a transfer.completed webhook. Only terminal statuses reach this —
+// intermediate ones (NEW/PROCESSING) are ignored upstream; the payout retry
+// path re-checks FLW by reference so missed webhooks are still recovered.
+export async function completePayoutFromWebhook(
+  transferReference: string,
+  status: string,
+  flwTransferId: string | null,
+): Promise<void> {
+  const payout = await prisma.payout.findUnique({
+    where: { flutterwaveReference: transferReference },
+  });
+  if (!payout) {
+    log.info(
+      { transferReference, status },
+      "Transfer webhook for unknown payout reference; ignoring",
+    );
+    return;
+  }
+
+  if (payout.status === "SUCCESSFUL") {
+    log.info({ payoutId: payout.id }, "Payout already successful; ignoring webhook");
+    return;
+  }
+
+  if (flwTransferId && payout.flutterwaveId !== flwTransferId) {
+    await prisma.payout.update({
+      where: { id: payout.id },
+      data: { flutterwaveId: flwTransferId },
+    });
+  }
+
+  const order = await prisma.order.findUniqueOrThrow({
+    where: { id: payout.orderId },
+  });
+
+  if (status === "successful") {
+    await completePayout(order, payout.id);
+    return;
+  }
+
+  // failed / reversed
+  await prisma.$transaction(async (tx) => {
+    await tx.payout.update({
+      where: { id: payout.id },
+      data: { status: "FAILED", completeMessage: `FLW webhook: ${status}` },
+    });
+    await tx.order.update({
+      where: { id: order.id },
+      data: { status: "PAYOUT_FAILED" },
+    });
+  });
+  log.warn(
+    { payoutId: payout.id, orderId: order.id, status },
+    "Payout failed per FLW transfer webhook",
+  );
+}
+
 async function completePayout(order: any, payoutId: string): Promise<void> {
   await prisma.$transaction(async (tx) => {
     await tx.payout.update({
@@ -126,7 +196,11 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
     });
 
     const bookTxId = `sell_payout:${order.id}`;
-    const payoutKobo = order.ngnAmountKobo - order.feeKobo;
+    // What the user actually receives: gross - platform fee - FLW fee.
+    const payoutKobo = sellPayoutFromOrder(order, FLW_PAYOUT_FEE_KOBO);
+    // The quote-time reservation was payout + FLW fee (= gross - platform fee),
+    // so releasing the full reservation undoes it exactly.
+    const reservedReleaseKobo = payoutKobo + FLW_PAYOUT_FEE_KOBO;
     await postTx(tx, bookTxId, order.id, [
       {
         account: "USER_CLEARING_INJ",
@@ -180,10 +254,15 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
     const treasury = await tx.treasuryState.findUnique({ where: { id: 1 } });
     if (treasury) {
       const reserved = BigInt(treasury.reservedNgnKobo);
-      const newReserved = reserved > payoutKobo ? reserved - payoutKobo : 0n;
-      if (reserved < payoutKobo) {
+      const newReserved =
+        reserved > reservedReleaseKobo ? reserved - reservedReleaseKobo : 0n;
+      if (reserved < reservedReleaseKobo) {
         log.warn(
-          { orderId: order.id, reserved: reserved.toString(), release: payoutKobo.toString() },
+          {
+            orderId: order.id,
+            reserved: reserved.toString(),
+            release: reservedReleaseKobo.toString(),
+          },
           "reservedNgnKobo below expected value at payout; clamping to zero",
         );
       }

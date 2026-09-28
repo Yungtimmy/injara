@@ -3,8 +3,9 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 enum OrderType {
@@ -97,7 +98,11 @@ model Order {
   userId               String      @map("user_id")
   status               OrderStatus
   injAmountBase        String      @map("inj_amount_base")
+  /// Total NGN in kobo. BUY: the full amount charged to the customer (gross + fee),
+  /// matching the Flutterwave `amount` (design K20). SELL: the gross INJ value,
+  /// where payout = ngnAmountKobo - feeKobo.
   ngnAmountKobo        BigInt      @map("ngn_amount_kobo")
+  /// Platform fee in kobo. Included in ngnAmountKobo for BUY; deducted from it for a SELL payout.
   feeKobo              BigInt      @map("fee_kobo")
   injAddress           String      @map("inj_address")
 

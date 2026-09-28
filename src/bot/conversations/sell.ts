@@ -1,6 +1,6 @@
 import type { MyContext, MyConversation } from "../bot.js";
 import { injBaseToHuman, koboToNgnString, injHumanToBase } from "../../domain/money.js";
-import { createSellQuote } from "../../services/orders.js";
+import { createSellQuote, friendlyOrderError } from "../../services/orders.js";
 import { quoteConfirmKeyboard, mainMenu } from "../menus.js";
 import { prisma } from "../../db/prisma.js";
 import { childLogger } from "../../utils/logger.js";
@@ -28,25 +28,43 @@ export async function sellConversation(
     return;
   }
 
+  // Show the user's live balance before asking for an amount — highlighted,
+  // since this is what they're selling from.
+  let userInjBalanceBase = "0";
+  try {
+    userInjBalanceBase = await getBankBalance(user.injAddress);
+  } catch {
+    log.warn({ address: user.injAddress }, "Failed to fetch INJ balance");
+  }
+
   await ctx.reply(
-    "Enter the amount of INJ you want to sell (e.g., 2):",
+    [
+      `<b>BALANCE: ${injBaseToHuman(userInjBalanceBase)} INJ</b>`,
+      "",
+      "Enter the amount of INJ you want to sell (e.g., 2):",
+    ].join("\n"),
+    { parse_mode: "HTML" },
   );
 
   const amountCtx = await conversation.waitFor("message:text");
   const injAmount = amountCtx.message.text.trim();
+
+  // /back returns to the welcome screen; any other command cancels.
+  if (injAmount.startsWith("/")) {
+    if (injAmount === "/back") {
+      const { sendWelcome } = await import("../welcome.js");
+      await sendWelcome(ctx);
+    } else {
+      await ctx.reply("Sell cancelled.", { reply_markup: mainMenu() });
+    }
+    return;
+  }
 
   if (!/^\d+(\.\d{1,8})?$/.test(injAmount)) {
     await ctx.reply("Invalid amount. Please enter a numeric value.", {
       reply_markup: mainMenu(),
     });
     return;
-  }
-
-  let userInjBalanceBase = "0";
-  try {
-    userInjBalanceBase = await getBankBalance(user.injAddress);
-  } catch {
-    log.warn({ address: user.injAddress }, "Failed to fetch INJ balance");
   }
 
   const injAmountBase = injHumanToBase(injAmount);
@@ -73,10 +91,7 @@ export async function sellConversation(
     );
   } catch (err) {
     log.error({ err, userId }, "Failed to create sell quote");
-    await ctx.reply(
-      `Error: ${(err as Error).message}`,
-      { reply_markup: mainMenu() },
-    );
+    await ctx.reply(friendlyOrderError(err), { reply_markup: mainMenu() });
     return;
   }
 

@@ -18,7 +18,12 @@ export async function post(
   postings: LedgerPosting[],
   idempotencySuffix: string,
 ): Promise<void> {
-  for (const p of postings) {
+  // Key includes the posting POSITION, not just account+direction: a book tx
+  // can legitimately hit the same account twice in the same direction (e.g. a
+  // buy capture debits TREASURY_NGN_FLW for the gross AND the fee), and an
+  // account+direction key would collide on the second leg and poison the retry.
+  for (let i = 0; i < postings.length; i++) {
+    const p = postings[i]!;
     await prisma.ledgerEntry.create({
       data: {
         bookTxId,
@@ -27,7 +32,7 @@ export async function post(
         asset: p.asset,
         amountBase: p.amountBase,
         direction: p.direction,
-        idempotencyKey: `${bookTxId}:${orderId}:${idempotencySuffix}:${p.account}:${p.direction}`,
+        idempotencyKey: `${bookTxId}:${orderId}:${idempotencySuffix}:${i}:${p.account}:${p.direction}`,
       },
     });
   }
@@ -43,7 +48,9 @@ export async function postTx(
   postings: LedgerPosting[],
   idempotencySuffix: string,
 ): Promise<void> {
-  for (const p of postings) {
+  // Same position-based key as post() — see the rationale there.
+  for (let i = 0; i < postings.length; i++) {
+    const p = postings[i]!;
     await tx.ledgerEntry.create({
       data: {
         bookTxId,
@@ -52,7 +59,7 @@ export async function postTx(
         asset: p.asset,
         amountBase: p.amountBase,
         direction: p.direction,
-        idempotencyKey: `${bookTxId}:${orderId}:${idempotencySuffix}:${p.account}:${p.direction}`,
+        idempotencyKey: `${bookTxId}:${orderId}:${idempotencySuffix}:${i}:${p.account}:${p.direction}`,
       },
     });
   }

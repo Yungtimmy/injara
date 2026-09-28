@@ -3,6 +3,17 @@ dist/
 .env
 .env.local
 *.log
+*.log.*
 pnpm-lock.yaml
 coverage/
 .turbo/
+.bin/
+*.dump
+cf-run.cmd
+cf-tunnel.log
+cf-tunnel.err.log
+app-run.log
+app-run.err.log
+worker-run.log
+worker-run.err.log
+.github/

@@ -1,8 +1,10 @@
 import type { MyContext } from "./bot.js";
 import { prisma } from "../db/prisma.js";
-import { injBaseToHuman, koboToNgnString } from "../domain/money.js";
+import { injBaseToHuman, koboToNgnString, sellPayoutFromOrder } from "../domain/money.js";
+import { FLW_PAYOUT_FEE_KOBO } from "../config/constants.js";
 import { mainMenu } from "./menus.js";
 import { isAdmin } from "./admin/utils.js";
+import { friendlyOrderError } from "../services/orders.js";
 import { childLogger } from "../utils/logger.js";
 
 const log = childLogger({ module: "callbacks" });
@@ -42,6 +44,10 @@ async function handleMenuCallback(ctx: MyContext, action: string): Promise<void>
       await ctx.conversation.enter("sell");
       break;
     }
+    case "withdraw": {
+      await ctx.conversation.enter("withdraw");
+      break;
+    }
     case "status": {
       const userId = String(ctx.from?.id);
       const user = await prisma.user.findUnique({
@@ -65,7 +71,12 @@ async function handleMenuCallback(ctx: MyContext, action: string): Promise<void>
 
       const lines = orders.map((o) => {
         const inj = injBaseToHuman(o.injAmountBase);
-        const ngn = koboToNgnString(o.ngnAmountKobo);
+        // NGN that changed hands for the user: BUY = amount charged,
+        // SELL = payout received (net of platform + FLW fees).
+        const ngn =
+          o.orderType === "BUY"
+            ? koboToNgnString(o.ngnAmountKobo)
+            : koboToNgnString(sellPayoutFromOrder(o, FLW_PAYOUT_FEE_KOBO));
         return `${o.publicId} | ${o.orderType} | ${o.status} | ${inj} INJ | NGN ${ngn}`;
       });
 
@@ -73,10 +84,6 @@ async function handleMenuCallback(ctx: MyContext, action: string): Promise<void>
         `Recent Orders\n\n${lines.join("\n")}`,
         { reply_markup: mainMenu() },
       );
-      break;
-    }
-    case "hist": {
-      await handleMenuCallback(ctx, "status");
       break;
     }
     case "help": {
@@ -109,19 +116,14 @@ async function handleMenuCallback(ctx: MyContext, action: string): Promise<void>
       await ctx.reply(helpText, { reply_markup: mainMenu() });
       break;
     }
-    case "support": {
-      await ctx.reply(
-        "Please describe your issue. Include your order ID if you have one.\n\nOur team will respond shortly.",
-        { reply_markup: mainMenu() },
-      );
-      break;
-    }
     case "banks": {
       await ctx.conversation.enter("manage-banks");
       break;
     }
     case "back": {
-      await ctx.reply("Main Menu:", { reply_markup: mainMenu() });
+      // Back returns to the welcome screen (same as /start) with live balance.
+      const { sendWelcome } = await import("./welcome.js");
+      await sendWelcome(ctx);
       break;
     }
   }
@@ -134,7 +136,21 @@ async function handleQuoteCallback(ctx: MyContext, action: string): Promise<void
   if (type === "ok") {
     await handleQuoteAccept(ctx, publicId);
   } else if (type === "no") {
-    await ctx.reply("Quote cancelled.", { reply_markup: mainMenu() });
+    // The quote button cancels the ORDER (releasing reservations), not just
+    // the conversation. Quote-Cancel for one that no longer exists is a no-op.
+    try {
+      const order = await prisma.order.findUnique({ where: { publicId } });
+      if (order && order.status === "QUOTED") {
+        const { cancelOrder } = await import("../services/orders.js");
+        const result = await cancelOrder(order.id, order.userId);
+        await ctx.reply(result.message, { reply_markup: mainMenu() });
+      } else {
+        await ctx.reply("Quote cancelled.", { reply_markup: mainMenu() });
+      }
+    } catch (err) {
+      log.error({ err, publicId }, "Failed to cancel quote");
+      await ctx.reply("Quote cancelled.", { reply_markup: mainMenu() });
+    }
   }
 }
 
@@ -149,6 +165,54 @@ async function handleQuoteAccept(ctx: MyContext, publicId: string): Promise<void
       return;
     }
 
+    if (order.orderType === "SELL") {
+      const { acceptSellQuote } = await import("../services/orders.js");
+      const { memo, treasuryAddress } = await acceptSellQuote(order.id);
+
+      // Custodial auto-pull: the bot transfers the INJ from the user's
+      // derived wallet to the treasury with the order memo, so the user
+      // doesn't have to send anything manually. The deposit watcher then
+      // detects the memo-tagged transfer and triggers the NGN payout.
+      const { pullSellDeposit } = await import("../services/withdraw.js");
+      try {
+        const { txHash } = await pullSellDeposit(
+          order.userId,
+          treasuryAddress,
+          memo,
+          order.injAmountBase,
+        );
+        await ctx.reply(
+          [
+            "✅ Sell order confirmed!",
+            "",
+            `Transferred ${injBaseToHuman(order.injAmountBase)} INJ to Injara treasury.`,
+            `Payout of NGN ${koboToNgnString(sellPayoutFromOrder(order, FLW_PAYOUT_FEE_KOBO))}`,
+            `will be sent to your bank account shortly.`,
+            "",
+            `Tx: ${txHash}`,
+          ].join("\n"),
+          { reply_markup: mainMenu() },
+        );
+      } catch (pullErr) {
+        log.error({ err: pullErr, publicId }, "Auto-pull failed after sell confirm");
+        // Order is now AWAITING_DEPOSIT — fall back to manual deposit with memo.
+        await ctx.reply(
+          [
+            "Quote accepted, but the automatic transfer failed.",
+            "",
+            `Please send ${injBaseToHuman(order.injAmountBase)} INJ to:`,
+            `${treasuryAddress}`,
+            "",
+            `With memo (exact): ${memo}`,
+            "",
+            `Error: ${(pullErr as Error).message}`,
+          ].join("\n"),
+          { reply_markup: mainMenu() },
+        );
+      }
+      return;
+    }
+
     if (order.orderType === "BUY") {
       const { acceptBuyQuote } = await import("../services/orders.js");
       const result = await acceptBuyQuote(order.id);
@@ -159,7 +223,7 @@ async function handleQuoteAccept(ctx: MyContext, publicId: string): Promise<void
           "Click below to pay:",
           "Payment window: 45 minutes",
           "",
-          `Amount: NGN ${koboToNgnString(order.ngnAmountKobo + order.feeKobo)}`,
+          `Amount: NGN ${koboToNgnString(order.ngnAmountKobo)}`,
         ].join("\n"),
         {
           reply_markup: {
@@ -172,12 +236,21 @@ async function handleQuoteAccept(ctx: MyContext, publicId: string): Promise<void
     }
   } catch (err) {
     log.error({ err, publicId }, "Failed to accept quote");
-    await ctx.reply(
-      `Error: ${(err as Error).message}`,
-      { reply_markup: mainMenu() },
-    );
+    await ctx.reply(friendlyOrderError(err), {
+      reply_markup: mainMenu(),
+    });
   }
 }
+
+const OPEN_PENDING_STATUSES = [
+  "QUOTED",
+  "AWAITING_PAYMENT",
+  "AWAITING_DEPOSIT",
+  "DEPOSIT_DETECTED",
+  "DEPOSIT_CONFIRMED",
+  "PAYOUT_PENDING",
+  "PAYOUT_PROCESSING",
+] as const;
 
 async function handleAdminCallback(ctx: MyContext, action: string): Promise<void> {
   if (!ctx.from || !isAdmin(ctx.from.id)) {
@@ -191,9 +264,14 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
       const treasury = await getTreasury();
       const available = availableInj(treasury);
 
+      const failedPayouts = await prisma.payout.count({ where: { status: "FAILED" } });
+      const pendingPayouts = await prisma.payout.count({
+        where: { status: { in: ["PENDING", "PROCESSING"] } },
+      });
+
       await ctx.reply(
         [
-          "Treasury Balance",
+          "🏦 Treasury Balance",
           "",
           `On-chain INJ: ${injBaseToHuman(treasury.onchainInjBase)} INJ`,
           `Reserved INJ: ${injBaseToHuman(treasury.reservedInjBase)} INJ`,
@@ -203,6 +281,7 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
           `FLW NGN: NGN ${koboToNgnString(treasury.flwAvailableNgnKobo)}`,
           `Reserved NGN: NGN ${koboToNgnString(treasury.reservedNgnKobo)}`,
           "",
+          `Payouts pending: ${pendingPayouts} | failed: ${failedPayouts}`,
           `Last synced: ${treasury.lastSyncedAt.toISOString()}`,
         ].join("\n"),
       );
@@ -210,11 +289,8 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
     }
     case "pending": {
       const pending = await prisma.order.findMany({
-        where: {
-          status: {
-            in: ["AWAITING_PAYMENT", "AWAITING_DEPOSIT", "DEPOSIT_DETECTED", "PAYOUT_PENDING"],
-          },
-        },
+        where: { status: { in: [...OPEN_PENDING_STATUSES] } },
+        orderBy: { createdAt: "asc" },
         take: 20,
       });
 
@@ -232,17 +308,138 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
       );
       break;
     }
+    case "failed": {
+      const failed = await prisma.order.findMany({
+        where: {
+          status: { in: ["PAYMENT_FAILED", "SEND_FAILED", "PAYOUT_FAILED", "MANUAL_REVIEW", "DEPOSIT_MISMATCH"] },
+        },
+        orderBy: { createdAt: "desc" },
+        take: 20,
+      });
+
+      if (failed.length === 0) {
+        await ctx.reply("No failed orders. 🎉");
+        return;
+      }
+
+      const lines = failed.map(
+        (o) => `${o.publicId} | ${o.orderType} | ${o.status} | ${o.createdAt.toISOString().slice(0, 16).replace("T", " ")}`,
+      );
+
+      await ctx.reply(
+        `Failed Orders (${failed.length})\n\n${lines.join("\n")}`,
+      );
+      break;
+    }
+    case "users": {
+      await ctx.reply(await buildUsersStats());
+      break;
+    }
+    case "revenue": {
+      await ctx.reply(await buildRevenueStats());
+      break;
+    }
     case "halt": {
-      process.env.MAINTENANCE_MODE = "true";
-      await ctx.reply("Trading halted.");
+      const { setMaintenanceMode } = await import("../config/env.js");
+      setMaintenanceMode(true);
+      await ctx.reply("⛔ Trading halted. All non-admin users will be blocked.");
       break;
     }
     case "resume": {
-      process.env.MAINTENANCE_MODE = "false";
-      await ctx.reply("Trading resumed.");
+      const { setMaintenanceMode } = await import("../config/env.js");
+      setMaintenanceMode(false);
+      await ctx.reply("✅ Trading resumed.");
       break;
     }
     default:
       await ctx.reply(`Admin action: ${action}`);
   }
+}
+
+async function buildUsersStats(): Promise<string> {
+  const [totalUsers, bannedUsers, usersWithWallets, totalOrders, activeFlags] =
+    await Promise.all([
+      prisma.user.count(),
+      prisma.user.count({ where: { isBanned: true } }),
+      prisma.user.count({ where: { injAddress: { not: null } } }),
+      prisma.order.count(),
+      prisma.riskFlag.count({ where: { active: true } }),
+    ]);
+
+  const dayAgo = new Date(Date.now() - 24 * 3600 * 1000);
+  const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000);
+  const [newToday, newWeek] = await Promise.all([
+    prisma.user.count({ where: { createdAt: { gte: dayAgo } } }),
+    prisma.user.count({ where: { createdAt: { gte: weekAgo } } }),
+  ]);
+
+  // Deep per-user stats: order counts and NGN volume per user.
+  const perUser = await prisma.user.findMany({
+    take: 15,
+    orderBy: { createdAt: "desc" },
+    include: {
+      _count: { select: { orders: true, bankAccounts: true } },
+      orders: { select: { ngnAmountKobo: true, orderType: true, status: true } },
+      riskFlags: { where: { active: true }, take: 3 },
+    },
+  });
+
+  const lines = perUser.map((u) => {
+    const completed = u.orders.filter((o) => o.status === "COMPLETED");
+    const volKobo = completed.reduce(
+      (acc, o) => acc + BigInt(o.ngnAmountKobo),
+      0n,
+    );
+    const buys = u.orders.filter((o) => o.orderType === "BUY").length;
+    const sells = u.orders.filter((o) => o.orderType === "SELL").length;
+    const flag = u.riskFlags.length > 0 ? " ⚠️" : "";
+    const banned = u.isBanned ? " 🚫" : "";
+    return (
+      `${u.firstName ?? u.username ?? u.telegramId}${flag}${banned}\n` +
+      `  TG: ${u.telegramId} | wallet: ${u.injAddress ? "✓" : "✗"} | banks: ${u._count.bankAccounts}\n` +
+      `  orders: ${u._count.orders} (B${buys}/S${sells}, ${completed.length} done) | vol: NGN ${koboToNgnString(volKobo)}`
+    );
+  });
+
+  return [
+    "👥 Users",
+    "",
+    `Total: ${totalUsers} (banned: ${bannedUsers})`,
+    `With wallets: ${usersWithWallets}`,
+    `New: ${newToday} today / ${newWeek} this week`,
+    `Orders placed all-time: ${totalOrders}`,
+    `Active risk flags: ${activeFlags}`,
+    "",
+    "— Recent users (up to 15) —",
+    ...(lines.length > 0 ? lines : ["None yet."]),
+  ].join("\n");
+}
+
+async function buildRevenueStats(): Promise<string> {
+  const completed = await prisma.order.findMany({
+    where: { status: "COMPLETED" },
+    select: { feeKobo: true, orderType: true, createdAt: true },
+  });
+
+  const totalFees = completed.reduce((acc, o) => acc + BigInt(o.feeKobo), 0n);
+  const dayAgo = new Date(Date.now() - 24 * 3600 * 1000);
+  const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000);
+  const fees24h = completed
+    .filter((o) => o.createdAt >= dayAgo)
+    .reduce((acc, o) => acc + BigInt(o.feeKobo), 0n);
+  const fees7d = completed
+    .filter((o) => o.createdAt >= weekAgo)
+    .reduce((acc, o) => acc + BigInt(o.feeKobo), 0n);
+
+  const buys = completed.filter((o) => o.orderType === "BUY").length;
+  const sells = completed.filter((o) => o.orderType === "SELL").length;
+
+  return [
+    "💰 Revenue (platform fees)",
+    "",
+    `Completed orders: ${completed.length} (B${buys}/S${sells})`,
+    `Fees 24h: NGN ${koboToNgnString(fees24h)}`,
+    `Fees 7d: NGN ${koboToNgnString(fees7d)}`,
+    `Fees all-time: NGN ${koboToNgnString(totalFees)}`,
+  ].join("\n");
 }
