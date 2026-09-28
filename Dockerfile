@@ -1,16 +1,15 @@
 FROM node:22-alpine AS base
-RUN corepack enable && corepack prepare pnpm@latest --activate
 WORKDIR /app
 
 FROM base AS deps
-COPY package.json pnpm-lock.yaml ./
-RUN pnpm install --frozen-lockfile
+COPY package.json package-lock.json ./
+# postinstall runs `prisma generate` so the client is ready for build
+RUN npm ci --no-audit --no-fund
 
 FROM base AS builder
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-RUN pnpm prisma generate
-RUN pnpm build
+RUN npm run build
 
 FROM base AS runner
 ENV NODE_ENV=production
@@ -20,4 +19,6 @@ COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/package.json ./
 
 EXPOSE 3000
+# Role (app or worker) is selected by the PROCESS_ROLE env var at runtime,
+# so the same image serves both services on Pxxl.
 CMD ["node", "dist/index.js"]
