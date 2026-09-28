@@ -52,9 +52,16 @@ const envSchema = z.object({
   LIFETIME_USER_NGN_KOBO: z.coerce.number().int().default(50_000_000),
   // Optional ops override for the NGN inventory pool. An EMPTY value in .env
   // must be treated as unset — z.coerce would otherwise turn "" into 0 and
-  // silently pin the sellable NGN pool to zero.
+  // silently pin the sellable NGN pool to zero. Blank-ish or non-numeric
+  // values (e.g. placeholders left in a PaaS env editor) are also treated as
+  // unset so a stray variable can never crash the process at boot.
   FLW_NGN_BALANCE_KOBO: z
-    .preprocess((v) => (v === "" || v === undefined ? undefined : v), z.coerce.number().int().optional()),
+    .preprocess((v) => {
+      if (v === undefined || v === null) return undefined;
+      const s = String(v).trim();
+      if (s === "" || !/^\d+$/.test(s)) return undefined;
+      return s;
+    }, z.coerce.number().int().optional()),
 
   MAINTENANCE_MODE: z.string().default("false").transform((v) => v === "true"),
   BUY_ENABLED: z.string().default("true").transform((v) => v === "true"),
