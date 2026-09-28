@@ -1,6 +1,7 @@
 import Fastify from "fastify";
 import { prisma } from "../db/prisma.js";
 import { getRedis } from "../redis/client.js";
+import { getEnv } from "../config/env.js";
 
 export async function buildServer() {
   const app = Fastify({
@@ -8,6 +9,27 @@ export async function buildServer() {
   });
 
   app.get("/healthz", async () => ({ status: "ok" }));
+
+  // Ops helper: reports the server's outbound IP (for FLW IP whitelisting)
+  // and the request's observed source IP. Admin-token gated.
+  app.get("/ops/egress-ip", async (req, reply) => {
+    const env = getEnv();
+    const token = String(req.headers["x-ops-token"] ?? "");
+    if (!env.OPS_TOKEN || token !== env.OPS_TOKEN) {
+      reply.code(401);
+      return { error: "unauthorized" };
+    }
+    let egress: string | null = null;
+    try {
+      const res = await fetch("https://api.ipify.org?format=json", {
+        signal: AbortSignal.timeout(8000),
+      });
+      egress = ((await res.json()) as { ip?: string }).ip ?? null;
+    } catch {
+      egress = null;
+    }
+    return { egressIp: egress, requestIp: req.ip };
+  });
 
   app.get("/readyz", async (_req, reply) => {
     try {

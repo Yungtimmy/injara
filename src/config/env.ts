@@ -16,6 +16,7 @@ const envSchema = z.object({
   ADMIN_ALERT_CHAT_ID: z.string().default(""),
 
   ADMIN_TOTP_SECRET: z.string().default(""),
+  OPS_TOKEN: z.string().default(""),
   REQUIRE_ADMIN_2FA: z.string().default("false").transform((v) => v === "true"),
 
   FLW_PUBLIC_KEY: z.string().default(""),
