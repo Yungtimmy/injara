@@ -61,6 +61,23 @@ async function startApp(env: ReturnType<typeof getEnv>) {
   }
 }
 
+/**
+ * Restart supervisor: a worker loop that throws (even before entering its
+ * internal try/catch) must not take down the whole container. Restart it
+ * with a short delay; all loops are idempotent by design.
+ */
+async function superviseWorker(name: string, fn: () => Promise<void>): Promise<void> {
+  for (;;) {
+    try {
+      await fn();
+      log.warn({ worker: name }, "worker loop exited cleanly; restarting in 5s");
+    } catch (err) {
+      log.error({ err, worker: name }, "worker loop crashed; restarting in 5s");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+  }
+}
+
 async function startWorker(env: ReturnType<typeof getEnv>) {
   log.info("Starting worker processes");
 
@@ -70,19 +87,19 @@ async function startWorker(env: ReturnType<typeof getEnv>) {
   const notifierBot = new Bot(env.TELEGRAM_BOT_TOKEN);
   setBot(notifierBot);
 
-  const processors = [
-    runOutboxProcessor(),
-    runPaymentWindowSweeper(),
-    runQuoteSweeper(),
-    runDepositWindowSweeper(),
-    runTreasurySyncer(),
+  const processors: Array<[string, () => Promise<void>]> = [
+    ["outbox-processor", runOutboxProcessor],
+    ["payment-window-sweeper", runPaymentWindowSweeper],
+    ["quote-sweeper", runQuoteSweeper],
+    ["deposit-window-sweeper", runDepositWindowSweeper],
+    ["treasury-syncer", runTreasurySyncer],
   ];
 
   if (env.DEPOSIT_MODE === "memo") {
-    processors.push(runDepositWatcher());
+    processors.push(["deposit-watcher", runDepositWatcher]);
   }
 
-  await Promise.all(processors);
+  await Promise.all(processors.map(([name, fn]) => superviseWorker(name, fn)));
 }
 
 process.on("SIGTERM", async () => {
