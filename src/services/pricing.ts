@@ -13,6 +13,13 @@ export interface PriceSnapshot {
   rawPayload: Record<string, unknown>;
 }
 
+/**
+ * Upper bound for serving a stale price when the feed is down (403/429/
+ * timeout). Keeps quoting alive during CoinGecko outages instead of failing
+ * every order; 1h caps how ancient a price we'll quote against.
+ */
+const STALE_PRICE_MAX_AGE_SEC = 3_600;
+
 export async function getSpot(): Promise<PriceSnapshot> {
   const redis = getRedis();
   const env = getEnv();
@@ -21,15 +28,26 @@ export async function getSpot(): Promise<PriceSnapshot> {
 
   const cached = await redis.get(cacheKey);
   const cachedAge = await redis.get(ageKey);
+  const ageSec = cachedAge ? (Date.now() - parseInt(cachedAge, 10)) / 1000 : null;
 
-  if (cached && cachedAge) {
-    const ageSec = (Date.now() - parseInt(cachedAge, 10)) / 1000;
-    if (ageSec < env.PRICE_MAX_AGE_SEC) {
-      return JSON.parse(cached) as PriceSnapshot;
-    }
+  if (cached && ageSec !== null && ageSec < env.PRICE_MAX_AGE_SEC) {
+    return JSON.parse(cached) as PriceSnapshot;
   }
 
-  return fetchAndCache();
+  try {
+    return await fetchAndCache();
+  } catch (err) {
+    // Feed down: fall back to the last-known-good price rather than block
+    // every quote. Bounded staleness keeps quotes roughly honest.
+    if (cached && ageSec !== null && ageSec <= STALE_PRICE_MAX_AGE_SEC) {
+      log.warn(
+        { err, ageSec },
+        "Price feed failed; serving last-known-good price",
+      );
+      return JSON.parse(cached) as PriceSnapshot;
+    }
+    throw err;
+  }
 }
 
 async function fetchAndCache(): Promise<PriceSnapshot> {
@@ -49,7 +67,15 @@ async function fetchAndCache(): Promise<PriceSnapshot> {
 
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
   if (!response.ok) {
-    throw new Error(`CoinGecko API error: ${response.status}`);
+    // 403 = CoinGecko blocks unauthenticated datacenter IPs outright.
+    // 429 = rate limit. Both are fixed by setting COINGECKO_API_KEY.
+    const hint =
+      response.status === 403
+        ? " (403: unauthenticated datacenter IPs are blocked — set COINGECKO_API_KEY)"
+        : response.status === 429
+          ? " (429: rate limited — set COINGECKO_API_KEY)"
+          : "";
+    throw new Error(`CoinGecko API error: ${response.status}${hint}`);
   }
 
   const data = (await response.json()) as Record<string, Record<string, string | number>>;
