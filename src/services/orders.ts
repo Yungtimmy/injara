@@ -106,9 +106,11 @@ const FRIENDLY_ORDER_ERRORS: Record<string, string> = {
   INSUFFICIENT_TREASURY:
     "We don't have enough INJ in inventory right now. Please try a smaller amount or check back soon.",
   INSUFFICIENT_NGN:
-    "We don't have enough NGN inventory right now. Please try again later.",
+    "We don't have enough NGN inventory right now. Please try a smaller amount or check back soon.",
   NGN_UNKNOWN:
     "Our NGN balance is temporarily unavailable. Please try again in a minute.",
+  PRICE_FEED:
+    "We couldn't get a live INJ price right now. Please try again in a minute.",
   EXCEEDS_MAX: "That amount is above the per-order limit.",
   BELOW_MIN: `Minimum order is ${MIN_INJ} INJ.`,
   ABOVE_MAX: `Maximum order is ${MAX_INJ} INJ.`,
@@ -117,6 +119,29 @@ const FRIENDLY_ORDER_ERRORS: Record<string, string> = {
   SELL_DISABLED: "Selling is temporarily disabled. Please check back soon.",
   QUOTE_EXPIRED: "That quote expired. Please start a new order.",
 };
+
+/**
+ * Known OrderError messages → code. grammY conversations run errors escaped
+ * from `conversation.external()` through structuredClone, which preserves
+ * `message` but DROPS custom props like `code` and class identity, so on the
+ * bot-side we can only recognize an error by its message. Keep this in sync
+ * with every OrderError thrown in this file.
+ */
+const ORDER_ERROR_MESSAGES: Array<{ match: string; code: keyof typeof FRIENDLY_ORDER_ERRORS }> = [
+  { match: "already have an open", code: "OPEN_ORDER" },
+  { match: "Insufficient treasury", code: "INSUFFICIENT_TREASURY" },
+  { match: "Insufficient NGN in treasury", code: "INSUFFICIENT_NGN" },
+  { match: "NGN inventory unknown", code: "NGN_UNKNOWN" },
+  { match: "INJ price feed unavailable", code: "PRICE_FEED" },
+  { match: "exceeds maximum payout", code: "EXCEEDS_MAX" },
+  { match: "exceeds maximum payable", code: "EXCEEDS_MAX" },
+  { match: "Minimum order is", code: "BELOW_MIN" },
+  { match: "Maximum order is", code: "ABOVE_MAX" },
+  { match: "Daily NGN limit exceeded", code: "DAILY_LIMIT" },
+  { match: "Buy is currently disabled", code: "BUY_DISABLED" },
+  { match: "Sell is currently disabled", code: "SELL_DISABLED" },
+  { match: "Quote has expired", code: "QUOTE_EXPIRED" },
+];
 
 /**
  * Enforce the per-order minimum (and MAX_INJ cap) in base units, so every
@@ -153,12 +178,13 @@ export function friendlyOrderError(err: unknown): string {
   if (err instanceof OrderError) {
     return FRIENDLY_ORDER_ERRORS[err.code] ?? err.message;
   }
+  // structuredClone (see ORDER_ERROR_MESSAGES) preserves `message` but drops
+  // `code`, so fall back to matching on message text.
   const msg = (err as Error | null)?.message ?? "";
-  if (msg.includes("already have an open")) {
-    return FRIENDLY_ORDER_ERRORS.OPEN_ORDER!;
-  }
-  if (msg.includes("Insufficient treasury")) {
-    return FRIENDLY_ORDER_ERRORS.INSUFFICIENT_TREASURY!;
+  for (const { match, code: mappedCode } of ORDER_ERROR_MESSAGES) {
+    if (msg.includes(match)) {
+      return FRIENDLY_ORDER_ERRORS[mappedCode]!;
+    }
   }
   return "Something went wrong. Please try again.";
 }
@@ -322,10 +348,17 @@ export async function createBuyQuote(
   const env = getEnv();
   if (!env.BUY_ENABLED) throw new OrderError("Buy is currently disabled", "BUY_DISABLED");
 
-  const price = await getSpot();
-  const snapshot = price;
+  // Validate the amount BEFORE touching the price feed (mirrors createSellQuote).
   const injAmountBase = injHumanToBase(injHuman);
   assertAmountBounds(injHuman);
+
+  let snapshot;
+  try {
+    snapshot = await getSpot();
+  } catch (err) {
+    log.error({ err }, "Price feed unavailable for buy quote");
+    throw new OrderError("INJ price feed unavailable", "PRICE_FEED");
+  }
 
   const { ok, available } = await canBuyInj(injAmountBase);
   if (!ok) {
@@ -682,10 +715,20 @@ export async function createSellQuote(
   const env = getEnv();
   if (!env.SELL_ENABLED) throw new OrderError("Sell is currently disabled", "SELL_DISABLED");
 
-  const price = await getSpot();
-  const snapshot = price;
+  // Validate the amount BEFORE touching the price feed, so user-input errors
+  // (BELOW_MIN / ABOVE_MAX) still surface even when the feed is down.
   const injAmountBase = injHumanToBase(injHuman);
   assertAmountBounds(injHuman);
+
+  // Redis/CoinGecko failures here used to escape as unmapped errors and show
+  // the user a generic "something went wrong" for ANY amount.
+  let snapshot;
+  try {
+    snapshot = await getSpot();
+  } catch (err) {
+    log.error({ err }, "Price feed unavailable for sell quote");
+    throw new OrderError("INJ price feed unavailable", "PRICE_FEED");
+  }
 
   let availableNgn: NgnKobo;
   try {

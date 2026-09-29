@@ -81,6 +81,16 @@ async function superviseWorker(name: string, fn: () => Promise<void>): Promise<v
 async function startWorker(env: ReturnType<typeof getEnv>) {
   log.info("Starting worker processes");
 
+  // Platform health probe: PaaS platforms (PXXL included) consider a
+  // deployment failed unless the container listens on the configured HTTP
+  // port, even for pure background workers. Serve /healthz + /readyz from
+  // buildServer() WITHOUT registering the bot/webhook routes — the worker
+  // never polls Telegram and must never receive updates.
+  const healthApp = await buildServer();
+  const port = parseInt(process.env.PORT ?? "3000", 10);
+  await healthApp.listen({ port, host: "0.0.0.0" });
+  log.info({ port }, "Worker health server started");
+
   // The worker posts Telegram notifications (order complete, expiry, admin
   // alerts). Give the notifier a bot API client WITHOUT starting polling —
   // only the app process polls. Without this, every notify* call is a no-op.
