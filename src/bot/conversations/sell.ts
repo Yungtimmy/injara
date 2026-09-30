@@ -37,11 +37,17 @@ export async function sellConversation(
     log.warn({ address: user.injAddress }, "Failed to fetch INJ balance");
   }
 
+  const { getEnv } = await import("../../config/env.js");
+  const minPayoutNgn = getEnv().MIN_SELL_NGN_KOBO / 100;
+  const minInjHint = minPayoutNgn > 0 && userInjBalanceBase !== "0"
+    ? ` (min payout NGN ${minPayoutNgn.toLocaleString()})`
+    : "";
+
   await ctx.reply(
     [
       `<b>BALANCE: ${injBaseToHuman(userInjBalanceBase)} INJ</b>`,
       "",
-      "Enter the amount of INJ you want to sell (e.g., 2):",
+      `Enter the amount of INJ you want to sell (e.g., 2):${minInjHint}`,
     ].join("\n"),
     { parse_mode: "HTML" },
   );

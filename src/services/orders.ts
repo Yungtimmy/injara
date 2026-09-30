@@ -113,6 +113,7 @@ const FRIENDLY_ORDER_ERRORS: Record<string, string> = {
     "We couldn't get a live INJ price right now. Please try again in a minute.",
   EXCEEDS_MAX: "That amount is above the per-order limit.",
   BELOW_MIN: `Minimum order is ${MIN_INJ} INJ.`,
+  BELOW_MIN_PAYOUT: `That sell is below the minimum payout. Please enter a larger INJ amount.`,
   ABOVE_MAX: `Maximum order is ${MAX_INJ} INJ.`,
   DAILY_LIMIT: "You've reached your daily NGN limit.",
   BUY_DISABLED: "Buying is temporarily disabled. Please check back soon.",
@@ -136,6 +137,7 @@ const ORDER_ERROR_MESSAGES: Array<{ match: string; code: keyof typeof FRIENDLY_O
   { match: "exceeds maximum payout", code: "EXCEEDS_MAX" },
   { match: "exceeds maximum payable", code: "EXCEEDS_MAX" },
   { match: "Minimum order is", code: "BELOW_MIN" },
+  { match: "Minimum sell payout is", code: "BELOW_MIN_PAYOUT" },
   { match: "Maximum order is", code: "ABOVE_MAX" },
   { match: "Daily NGN limit exceeded", code: "DAILY_LIMIT" },
   { match: "Buy is currently disabled", code: "BUY_DISABLED" },
@@ -746,6 +748,16 @@ export async function createSellQuote(
     env.SELL_FEE_BPS,
     FLW_PAYOUT_FEE_KOBO,
   );
+
+  // NGN-denominated minimum: what the seller receives (net of platform and
+  // FLW fees) must clear MIN_SELL_NGN_KOBO, so the bound holds no matter
+  // where the INJ price trades. Env-tunable while testing.
+  if (payout < BigInt(env.MIN_SELL_NGN_KOBO)) {
+    throw new OrderError(
+      `Minimum sell payout is NGN ${koboToNgnString(BigInt(env.MIN_SELL_NGN_KOBO))}`,
+      "BELOW_MIN_PAYOUT",
+    );
+  }
 
   if (payout + FLW_PAYOUT_FEE_KOBO > availableNgn) {
     throw new OrderError("Insufficient NGN in treasury", "INSUFFICIENT_NGN");

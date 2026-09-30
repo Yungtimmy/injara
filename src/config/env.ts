@@ -44,6 +44,9 @@ const envSchema = z.object({
 
   BUY_FEE_BPS: z.coerce.number().int().default(200),
   SELL_FEE_BPS: z.coerce.number().int().default(200),
+  // Floor on what a seller receives (gross − platform fee − FLW fee), in
+  // kobo. ₦1,000 default keeps tiny orders from wasting FLW transfer fees.
+  MIN_SELL_NGN_KOBO: z.coerce.number().int().default(100_000),
   QUOTE_TTL_SEC: z.coerce.number().int().default(180),
   PAYMENT_WINDOW_SEC: z.coerce.number().int().default(2700),
   PENDING_GRACE_SEC: z.coerce.number().int().default(1800),
