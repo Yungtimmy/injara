@@ -68,6 +68,14 @@ const envSchema = z.object({
       return s;
     }, z.coerce.number().int().optional()),
 
+  // Alert (Telegram admin) when the sellable NGN pool (FLW balance minus
+  // reservations) drops below this many kobo. SELL payouts drain the pool;
+  // BUY payments refill it. Set negative to disable. Default: ₦250,000.
+  NGN_POOL_ALERT_KOBO: z.coerce.number().int().default(25_000_000),
+  // Minimum seconds between repeated low-pool alerts so a stuck pool doesn't
+  // spam the admin chat. Default 6h.
+  NGN_POOL_ALERT_COOLDOWN_SEC: z.coerce.number().int().default(21_600),
+
   MAINTENANCE_MODE: z.string().default("false").transform((v) => v === "true"),
   BUY_ENABLED: z.string().default("true").transform((v) => v === "true"),
   SELL_ENABLED: z.string().default("true").transform((v) => v === "true"),

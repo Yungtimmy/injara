@@ -15,6 +15,7 @@ import { runQuoteSweeper } from "./workers/quote-sweeper.js";
 import { runDepositWindowSweeper } from "./workers/deposit-window-sweeper.js";
 import { runDepositWatcher } from "./workers/deposit-watcher.js";
 import { runTreasurySyncer } from "./workers/treasury-syncer.js";
+import { runChargeVerifySweeper } from "./workers/charge-verify-sweeper.js";
 
 const log = logger;
 
@@ -47,6 +48,20 @@ async function startApp(env: ReturnType<typeof getEnv>) {
   await app.listen({ port, host: "0.0.0.0" });
 
   log.info({ port }, "HTTP server started");
+
+  // Best-effort: publish the slash-command menu so Telegram autocompletes
+  // /buy /sell /bank /orders /help in the client UI.
+  await bot.api
+    .setMyCommands([
+      { command: "start", description: "Open Injara" },
+      { command: "buy", description: "Buy INJ" },
+      { command: "sell", description: "Sell INJ" },
+      { command: "bank", description: "Manage bank accounts" },
+      { command: "orders", description: "Recent orders" },
+      { command: "help", description: "How Injara works" },
+      { command: "cancel", description: "Cancel your open order" },
+    ])
+    .catch((err: unknown) => log.warn({ err }, "setMyCommands failed (non-fatal)"));
 
   if (env.TELEGRAM_MODE === "polling") {
     bot.start({
@@ -103,6 +118,7 @@ async function startWorker(env: ReturnType<typeof getEnv>) {
     ["quote-sweeper", runQuoteSweeper],
     ["deposit-window-sweeper", runDepositWindowSweeper],
     ["treasury-syncer", runTreasurySyncer],
+    ["charge-verify-sweeper", runChargeVerifySweeper],
   ];
 
   if (env.DEPOSIT_MODE === "memo") {

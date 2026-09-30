@@ -49,71 +49,11 @@ async function handleMenuCallback(ctx: MyContext, action: string): Promise<void>
       break;
     }
     case "status": {
-      const userId = String(ctx.from?.id);
-      const user = await prisma.user.findUnique({
-        where: { telegramId: userId },
-      });
-      if (!user) {
-        await ctx.reply("Please /start first.");
-        return;
-      }
-
-      const orders = await prisma.order.findMany({
-        where: { userId: user.id },
-        orderBy: { createdAt: "desc" },
-        take: 5,
-      });
-
-      if (orders.length === 0) {
-        await ctx.reply("No orders found.", { reply_markup: mainMenu() });
-        return;
-      }
-
-      const lines = orders.map((o) => {
-        const inj = injBaseToHuman(o.injAmountBase);
-        // NGN that changed hands for the user: BUY = amount charged,
-        // SELL = payout received (net of platform + FLW fees).
-        const ngn =
-          o.orderType === "BUY"
-            ? koboToNgnString(o.ngnAmountKobo)
-            : koboToNgnString(sellPayoutFromOrder(o, FLW_PAYOUT_FEE_KOBO));
-        return `${o.publicId} | ${o.orderType} | ${o.status} | ${inj} INJ | NGN ${ngn}`;
-      });
-
-      await ctx.reply(
-        `Recent Orders\n\n${lines.join("\n")}`,
-        { reply_markup: mainMenu() },
-      );
+      await replyRecentOrders(ctx);
       break;
     }
     case "help": {
-      const helpText = [
-        "Injara Help",
-        "",
-        "Buy INJ:",
-        "1. Click 'Buy INJ'",
-        "2. Enter amount of INJ you want",
-        "3. Confirm the quote (locked for 3 minutes)",
-        "4. Pay via Flutterwave (card, bank transfer, USSD)",
-        "5. INJ is sent to your Injective address automatically",
-        "",
-        "Sell INJ:",
-        "1. Click 'Sell INJ'",
-        "2. Enter amount of INJ to sell",
-        "3. Confirm the quote",
-        "4. Send INJ to the treasury address with the memo",
-        "5. NGN is sent to your bank account",
-        "",
-        "Important:",
-        "- No-KYC limit: NGN 100,000 per order/day",
-        "- Lifetime limit: NGN 500,000",
-        "- Payment window: 45 minutes",
-        "- Deposit window: 15 minutes",
-        "",
-        "For support, click 'Support' and describe your issue.",
-      ].join("\n");
-
-      await ctx.reply(helpText, { reply_markup: mainMenu() });
+      await replyHelp(ctx);
       break;
     }
     case "banks": {
@@ -242,6 +182,87 @@ async function handleQuoteAccept(ctx: MyContext, publicId: string): Promise<void
   }
 }
 
+/**
+ * Recent-orders view, shared by the ORDERS menu button and the /orders
+ * command so the two never drift.
+ */
+export async function replyRecentOrders(ctx: MyContext): Promise<void> {
+  const userId = String(ctx.from?.id);
+  const user = await prisma.user.findUnique({
+    where: { telegramId: userId },
+  });
+  if (!user) {
+    await ctx.reply("Please /start first.");
+    return;
+  }
+
+  const orders = await prisma.order.findMany({
+    where: { userId: user.id },
+    orderBy: { createdAt: "desc" },
+    take: 5,
+  });
+
+  if (orders.length === 0) {
+    await ctx.reply("No orders found.", { reply_markup: mainMenu() });
+    return;
+  }
+
+  const lines = orders.map((o) => {
+    const inj = injBaseToHuman(o.injAmountBase);
+    // NGN that changed hands for the user: BUY = amount charged,
+    // SELL = payout received (net of platform + FLW fees).
+    const ngn =
+      o.orderType === "BUY"
+        ? koboToNgnString(o.ngnAmountKobo)
+        : koboToNgnString(sellPayoutFromOrder(o, FLW_PAYOUT_FEE_KOBO));
+    return `${o.publicId} | ${o.orderType} | ${o.status} | ${inj} INJ | NGN ${ngn}`;
+  });
+
+  await ctx.reply(
+    `Recent Orders\n\n${lines.join("\n")}`,
+    { reply_markup: mainMenu() },
+  );
+}
+
+/** Help text, shared by the HELP menu button and the /help command. */
+export async function replyHelp(ctx: MyContext): Promise<void> {
+  const helpText = [
+    "Injara Help",
+    "",
+    "Buy INJ:",
+    "1. Click 'Buy INJ' or send /buy",
+    "2. Enter amount of INJ you want",
+    "3. Confirm the quote (locked for 3 minutes)",
+    "4. Pay via Flutterwave (card, bank transfer, USSD)",
+    "5. INJ is sent to your Injective address automatically",
+    "",
+    "Sell INJ:",
+    "1. Click 'Sell INJ' or send /sell",
+    "2. Enter amount of INJ to sell",
+    "3. Confirm the quote",
+    "4. Send INJ to the treasury address with the memo",
+    "5. NGN is sent to your bank account",
+    "",
+    "Commands:",
+    "/buy - buy INJ",
+    "/sell - sell INJ",
+    "/bank - manage bank accounts",
+    "/orders - recent orders",
+    "/help - this message",
+    "/cancel - cancel your open order",
+    "",
+    "Important:",
+    "- No-KYC limit: NGN 100,000 per order/day",
+    "- Lifetime limit: NGN 500,000",
+    "- Payment window: 45 minutes",
+    "- Deposit window: 15 minutes",
+    "",
+    "For support, click 'Support' and describe your issue.",
+  ].join("\n");
+
+  await ctx.reply(helpText, { reply_markup: mainMenu() });
+}
+
 const OPEN_PENDING_STATUSES = [
   "QUOTED",
   "AWAITING_PAYMENT",
@@ -251,6 +272,15 @@ const OPEN_PENDING_STATUSES = [
   "PAYOUT_PENDING",
   "PAYOUT_PROCESSING",
 ] as const;
+
+/** Compact age like "3h12m" / "2d4h" / "45m" for admin order lists. */
+function formatAge(from: Date): string {
+  const mins = Math.max(0, Math.floor((Date.now() - from.getTime()) / 60_000));
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 48) return `${hours}h${mins % 60}m`;
+  return `${Math.floor(hours / 24)}d${hours % 24}h`;
+}
 
 async function handleAdminCallback(ctx: MyContext, action: string): Promise<void> {
   if (!ctx.from || !isAdmin(ctx.from.id)) {
@@ -299,9 +329,15 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
         return;
       }
 
-      const lines = pending.map(
-        (o) => `${o.publicId} | ${o.orderType} | ${o.status}`,
-      );
+      const lines = pending.map((o) => {
+        const inj = injBaseToHuman(o.injAmountBase);
+        // Per-side NGN convention: BUY = total the customer pays (incl. fee),
+        // SELL = gross INJ value (fee deducted from their payout).
+        const ngn = koboToNgnString(BigInt(o.ngnAmountKobo));
+        const fee = koboToNgnString(BigInt(o.feeKobo));
+        const age = formatAge(o.createdAt);
+        return `${o.publicId} | ${o.orderType} | ${o.status} | ${inj} INJ | NGN ${ngn} | fee NGN ${fee} | ${age}`;
+      });
 
       await ctx.reply(
         `Pending Orders (${pending.length})\n\n${lines.join("\n")}`,
@@ -416,30 +452,37 @@ async function buildUsersStats(): Promise<string> {
 }
 
 async function buildRevenueStats(): Promise<string> {
-  const completed = await prisma.order.findMany({
-    where: { status: "COMPLETED" },
-    select: { feeKobo: true, orderType: true, createdAt: true },
+  // Revenue = actual FEES_NGN ledger postings (booked at payment capture /
+  // payout time), NOT feeKobo summed over COMPLETED orders — a paid order
+  // stuck in PENDING/SENDING is still real revenue.
+  const entries = await prisma.ledgerEntry.findMany({
+    where: { account: "FEES_NGN", direction: "credit" },
+    select: { amountBase: true, createdAt: true },
   });
 
-  const totalFees = completed.reduce((acc, o) => acc + BigInt(o.feeKobo), 0n);
-  const dayAgo = new Date(Date.now() - 24 * 3600 * 1000);
-  const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000);
-  const fees24h = completed
-    .filter((o) => o.createdAt >= dayAgo)
-    .reduce((acc, o) => acc + BigInt(o.feeKobo), 0n);
-  const fees7d = completed
-    .filter((o) => o.createdAt >= weekAgo)
-    .reduce((acc, o) => acc + BigInt(o.feeKobo), 0n);
+  const now = Date.now();
+  let totalFees = 0n;
+  let fees24h = 0n;
+  let fees7d = 0n;
+  for (const e of entries) {
+    const amt = BigInt(e.amountBase);
+    totalFees += amt;
+    const ageMs = now - e.createdAt.getTime();
+    if (ageMs <= 24 * 3600 * 1000) fees24h += amt;
+    if (ageMs <= 7 * 24 * 3600 * 1000) fees7d += amt;
+  }
 
-  const buys = completed.filter((o) => o.orderType === "BUY").length;
-  const sells = completed.filter((o) => o.orderType === "SELL").length;
+  const completed = await prisma.order.count({ where: { status: "COMPLETED" } });
+  const buys = await prisma.order.count({ where: { status: "COMPLETED", orderType: "BUY" } });
+  const sells = completed - buys;
 
   return [
     "💰 Revenue (platform fees)",
     "",
-    `Completed orders: ${completed.length} (B${buys}/S${sells})`,
     `Fees 24h: NGN ${koboToNgnString(fees24h)}`,
     `Fees 7d: NGN ${koboToNgnString(fees7d)}`,
     `Fees all-time: NGN ${koboToNgnString(totalFees)}`,
+    "",
+    `Completed orders: ${completed} (B${buys}/S${sells})`,
   ].join("\n");
 }

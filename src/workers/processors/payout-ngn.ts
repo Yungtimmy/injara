@@ -73,20 +73,27 @@ export async function processPayoutNgn(job: any): Promise<void> {
 
   try {
     const existingTransfer = await getTransferByReference(payout.flutterwaveReference);
-    if (existingTransfer && existingTransfer.status === "SUCCESSFUL") {
-      await completePayout(order, payout.id);
-      return;
-    }
-    if (existingTransfer && existingTransfer.status === "FAILED") {
-      await prisma.payout.update({
-        where: { id: payout.id },
-        data: { status: "FAILED" },
-      });
-      await prisma.order.update({
-        where: { id: orderId },
-        data: { status: "PAYOUT_FAILED" },
-      });
-      return;
+    if (existingTransfer) {
+      // FLW returns lowercase statuses ("successful"/"failed") over REST while
+      // the transfer.created webhook uses uppercase — compare case-insensitively
+      // or a completed transfer is never recognized and the payout stays
+      // PENDING forever (even though the user's money already left FLW).
+      const tStatus = existingTransfer.status?.toLowerCase();
+      if (tStatus === "successful") {
+        await completePayout(order, payout.id);
+        return;
+      }
+      if (tStatus === "failed") {
+        await prisma.payout.update({
+          where: { id: payout.id },
+          data: { status: "FAILED" },
+        });
+        await prisma.order.update({
+          where: { id: orderId },
+          data: { status: "PAYOUT_FAILED" },
+        });
+        return;
+      }
     }
   } catch {
     // Transfer not found, proceed to create
@@ -108,9 +115,10 @@ export async function processPayoutNgn(job: any): Promise<void> {
     data: { flutterwaveId: String(transfer.id) },
   });
 
-  if (transfer.status === "SUCCESSFUL") {
+  // Case-insensitive: FLW REST returns lowercase here too.
+  if (transfer.status?.toLowerCase() === "successful") {
     await completePayout(order, payout.id);
-  } else if (transfer.status === "FAILED") {
+  } else if (transfer.status?.toLowerCase() === "failed") {
     await prisma.payout.update({
       where: { id: payout.id },
       data: { status: "FAILED" },
@@ -181,6 +189,11 @@ export async function completePayoutFromWebhook(
 }
 
 async function completePayout(order: any, payoutId: string): Promise<void> {
+  // Prisma's default 5s interactive-transaction timeout is too tight here:
+  // three ledger posting groups (each with balance assertions) plus the
+  // treasury row lock routinely exceed it on a pooled Postgres (Supabase),
+  // aborting with P2028 and rolling the whole completion back — which is how
+  // payouts end up stuck in PENDING even after FLW has sent the money.
   await prisma.$transaction(async (tx) => {
     await tx.payout.update({
       where: { id: payoutId },
@@ -278,7 +291,7 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
         payload: { orderId: order.id },
       },
     });
-  });
+  }, { timeout: 30_000, maxWait: 10_000 });
 
   log.info(
     { orderId: order.id, publicId: order.publicId },

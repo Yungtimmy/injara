@@ -1,7 +1,7 @@
 import { prisma } from "../../db/prisma.js";
 import { verifyByReference } from "../../services/flutterwave.js";
 import { isSuccessfulBuyCharge } from "../../domain/money.js";
-import { postTx } from "../../services/ledger.js";
+import { confirmBuyCharge } from "./buy-capture.js";
 import { childLogger } from "../../utils/logger.js";
 
 const log = childLogger({ processor: "flw-charge" });
@@ -91,61 +91,13 @@ export async function processFlwCharge(job: any): Promise<void> {
     return;
   }
 
-  await prisma.$transaction(async (tx) => {
-    await tx.order.update({
-      where: { id: order.id },
-      data: {
-        status: "PAYMENT_CONFIRMED",
-        flwTransactionId: String(verifyResult.data.id),
-        paymentConfirmedAt: new Date(),
-      },
-    });
+  // Shared idempotent confirmation: CAS on order status guards double
+  // processing if the sweeper confirmed the charge concurrently.
+  await confirmBuyCharge(order, String(verifyResult.data.id));
 
-    // ngnAmountKobo is the full charge (gross + fee); split it so the gross
-    // INJ value lands in clearing and the platform fee is booked as revenue.
-    const grossKobo = order.ngnAmountKobo - order.feeKobo;
-    const bookTxId = `buy_ngn_captured:${order.id}`;
-    await postTx(tx, bookTxId, order.id, [
-      {
-        account: "TREASURY_NGN_FLW",
-        asset: "NGN",
-        amountBase: grossKobo.toString(),
-        direction: "debit",
-      },
-      {
-        account: "USER_CLEARING_NGN",
-        asset: "NGN",
-        amountBase: grossKobo.toString(),
-        direction: "credit",
-      },
-      {
-        account: "TREASURY_NGN_FLW",
-        asset: "NGN",
-        amountBase: order.feeKobo.toString(),
-        direction: "debit",
-      },
-      {
-        account: "FEES_NGN",
-        asset: "NGN",
-        amountBase: order.feeKobo.toString(),
-        direction: "credit",
-      },
-    ], "ngn_capture");
-
-    await tx.outboxJob.create({
-      data: {
-        kind: "send-inj",
-        payload: {
-          orderId: order.id,
-          idempotencyKey: `send:${order.id}`,
-        },
-      },
-    });
-
-    await tx.webhookEvent.update({
-      where: { id: webhookEvent.id },
-      data: { processedAt: new Date(), orderId: order.id },
-    });
+  await prisma.webhookEvent.update({
+    where: { id: webhookEvent.id },
+    data: { processedAt: new Date(), orderId: order.id },
   });
 
   log.info(
@@ -153,4 +105,3 @@ export async function processFlwCharge(job: any): Promise<void> {
     "Payment confirmed, INJ send enqueued",
   );
 }
-

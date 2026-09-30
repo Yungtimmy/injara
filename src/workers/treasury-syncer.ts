@@ -1,4 +1,6 @@
 import { syncTreasuryInj, syncTreasuryNgn } from "../services/treasury.js";
+import { checkNgnPoolAlert } from "../services/ngn-pool-alert.js";
+import { notifyAdmin } from "../services/notifications.js";
 import { getEnv } from "../config/env.js";
 import { childLogger } from "../utils/logger.js";
 
@@ -30,6 +32,15 @@ export async function runTreasurySyncer(): Promise<void> {
           log.error({ err }, "Treasury NGN sync error");
         }
       }
+    }
+
+    // Low-water alert on the sellable NGN pool (balance minus reservations).
+    // Fires a Telegram admin alert at most once per cooldown window; fails
+    // quietly so an alert problem never disturbs syncing.
+    try {
+      await checkNgnPoolAlert(notifyAdmin);
+    } catch (err) {
+      log.error({ err }, "NGN pool alert check error");
     }
 
     await new Promise((resolve) => setTimeout(resolve, SYNC_INTERVAL));

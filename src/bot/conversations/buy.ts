@@ -5,7 +5,6 @@ import { getBankBalance } from "../../services/injective.js";
 import { quoteConfirmKeyboard, mainMenu } from "../menus.js";
 import { prisma } from "../../db/prisma.js";
 import { childLogger } from "../../utils/logger.js";
-import { getEnv } from "../../config/env.js";
 
 const log = childLogger({ conversation: "buy" });
 
@@ -68,29 +67,15 @@ export async function buyConversation(
     return;
   }
 
-  const env = getEnv();
   const { getSpot } = await import("../../services/pricing.js");
   const price = await getSpot();
-  const { buyPayableKobo } = await import("../../domain/money.js");
-  const { payable } = buyPayableKobo(injAmount, price.injNgn, env.BUY_FEE_BPS);
 
-  // Early sanity check against the NGN pool (synced FLW balance, or the env
-  // override when set). Definitive NGN enforcement still happens on the
-  // SELL side; here it just catches "pool can't cover this" before quoting.
-  let ngnAvailableKobo = 0n;
-  try {
-    const { ngnAvailable } = await import("../../services/treasury.js");
-    ngnAvailableKobo = await ngnAvailable();
-  } catch (err) {
-    log.warn({ err }, "ngnAvailable failed during buy quote (treasury error)");
-  }
-  if (ngnAvailableKobo > 0n && payable > ngnAvailableKobo) {
-    await ctx.reply(
-      `Insufficient NGN balance. You need NGN ${koboToNgnString(payable)} but have NGN ${koboToNgnString(ngnAvailableKobo)}.`,
-      { reply_markup: mainMenu() },
-    );
-    return;
-  }
+  // NB: deliberately NO NGN-pool check on the BUY path. A buy charges the
+  // customer NGN and only consumes INJ inventory (enforced in createBuyQuote
+  // via canBuyInj); the payment INCREASES the Flutterwave NGN balance, so a
+  // low FLW balance is never a reason to block a buy — blocking it would stop
+  // the very inflow that refills the pool. The NGN pool gates SELL payouts
+  // only (createSellQuote), where money actually leaves the wallet.
 
   let quote;
   try {

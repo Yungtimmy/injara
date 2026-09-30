@@ -9,8 +9,9 @@ const m = vi.hoisted(() => {
   const outboxCreate = vi.fn();
   const verifyByReference = vi.fn();
 
+  const txOrderUpdateMany = vi.fn();
   const tx = {
-    order: { update: txOrderUpdate },
+    order: { update: txOrderUpdate, updateMany: txOrderUpdateMany },
     outboxJob: { create: outboxCreate },
     webhookEvent: { update: webhookUpdate },
   };
@@ -27,6 +28,7 @@ const m = vi.hoisted(() => {
     orderFindFirst,
     orderUpdate,
     txOrderUpdate,
+    txOrderUpdateMany,
     outboxCreate,
     verifyByReference,
     prisma,
@@ -120,14 +122,28 @@ describe("processFlwCharge routing", () => {
     m.webhookFindUniqueOrThrow.mockResolvedValue(makeWebhookEvent());
     m.orderFindFirst.mockResolvedValue(makeOrder());
     m.verifyByReference.mockResolvedValue(makeVerify());
+    // CAS claim inside confirmBuyCharge must succeed for the capture to run.
+    m.txOrderUpdateMany.mockResolvedValue({ count: 1 });
 
     await processFlwCharge({ webhookEventId: "wh_1" });
 
-    expect(m.txOrderUpdate).toHaveBeenCalledTimes(1);
-    expect(m.txOrderUpdate.mock.calls[0]![0].data.status).toBe("PAYMENT_CONFIRMED");
+    expect(m.txOrderUpdateMany).toHaveBeenCalledTimes(1);
+    expect(m.txOrderUpdateMany.mock.calls[0]![0].data.status).toBe("PAYMENT_CONFIRMED");
     expect(m.outboxCreate).toHaveBeenCalledTimes(1);
     expect(m.outboxCreate.mock.calls[0]![0].data.kind).toBe("send-inj");
     expect(m.orderUpdate).not.toHaveBeenCalled();
+  });
+
+  it("skips capture when another path already confirmed the order (idempotent)", async () => {
+    m.webhookFindUniqueOrThrow.mockResolvedValue(makeWebhookEvent());
+    m.orderFindFirst.mockResolvedValue(makeOrder());
+    m.verifyByReference.mockResolvedValue(makeVerify());
+    // CAS loses: the sweeper confirmed the payment a moment earlier.
+    m.txOrderUpdateMany.mockResolvedValue({ count: 0 });
+
+    await processFlwCharge({ webhookEventId: "wh_1" });
+
+    expect(m.outboxCreate).not.toHaveBeenCalled();
   });
 
   it("does not re-send when the order is already past PAYMENT_CONFIRMED", async () => {

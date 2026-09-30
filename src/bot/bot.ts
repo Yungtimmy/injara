@@ -19,6 +19,7 @@ import { manageBanksConversation } from "./conversations/manage-banks.js";
 import { withdrawConversation } from "./conversations/withdraw.js";
 import { mainMenu, adminMenu } from "./menus.js";
 import { handleCallbacks } from "./callbacks.js";
+import { registerSlashCommands } from "./commands.js";
 import { isAdmin } from "./admin/utils.js";
 import { assignWalletToUser } from "../services/wallet.js";
 
@@ -172,6 +173,9 @@ export function createBot(): Bot<MyContext> {
     }
     await ctx.reply("Admin Panel", { reply_markup: adminMenu() });
   });
+
+  // /buy /sell /bank /orders /help /withdraw — same flows as the menu buttons.
+  registerSlashCommands(bot);
 
   bot.on("callback_query:data", handleCallbacks);
 

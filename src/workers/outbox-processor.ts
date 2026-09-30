@@ -69,9 +69,12 @@ async function processFlwTransfer(job: any): Promise<void> {
   if (!transferRef) {
     log.warn({ jobId: job.id, flwTransferId }, "Transfer webhook without reference; ignoring");
   } else if (
-    status === "successful" ||
-    status === "failed" ||
-    status === "reversed"
+    // Case-insensitive: the transfer.created webhook payload uses UPPERCASE
+    // ("SUCCESSFUL") while transfer.completed uses lowercase — normalize so a
+    // successful transfer is never left sitting in PENDING.
+    status.toLowerCase() === "successful" ||
+    status.toLowerCase() === "failed" ||
+    status.toLowerCase() === "reversed"
     // NB: intermediate statuses (NEW/PROCESSING) are ignored here; the payout
     // poller path re-checks FLW by reference on every retry, so terminal
     // states are eventually picked up even if this webhook was missed.
