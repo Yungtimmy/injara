@@ -25,6 +25,14 @@ import { assignWalletToUser } from "../services/wallet.js";
 
 const log = childLogger({ module: "bot" });
 
+/**
+ * Pending /release plans per admin id (two-step confirm). In-memory by
+ * design: a restart just means the admin re-runs /release, and the execute
+ * path re-vets the order anyway (planRelease + CAS) so a stale plan cannot
+ * release the wrong thing.
+ */
+const pendingReleases = new Map<number, { publicId: string; fromStatus: string }>();
+
 export type SessionData = Record<string, never>;
 export type BaseContext = Context & SessionFlavor<SessionData>;
 export type MyContext = BaseContext & ConversationFlavor<BaseContext>;
@@ -165,6 +173,134 @@ export function createBot(): Bot<MyContext> {
   bot.command("back", async (ctx) => {
     const { sendWelcome } = await import("./welcome.js");
     await sendWelcome(ctx);
+  });
+
+  // Admin: /release <publicId> — vet and release a stuck reservation.
+  // Two-step: the first call shows the plan (order, held amount, warnings),
+  // /release confirm executes it. One-open-slot at a time so concurrent
+  // releases of different orders can't cross wires.
+  bot.command("release", async (ctx) => {
+    if (!ctx.from || !isAdmin(ctx.from.id)) {
+      return ctx.reply("Not authorized.");
+    }
+
+    const arg = (ctx.match ?? "").trim();
+    const pending = pendingReleases.get(ctx.from.id);
+
+    if (arg.toLowerCase() === "confirm") {
+      if (!pending) {
+        return ctx.reply("Nothing pending. Run /release <order-id> first.");
+      }
+      pendingReleases.delete(ctx.from.id);
+      try {
+        const { planRelease, executeRelease } = await import("../services/admin-release.js");
+        const plan = await planRelease(pending.publicId);
+        const result = await executeRelease(plan);
+        const parts: string[] = [];
+        if (result.releasedInjBase > 0n) {
+          const { injBaseToHuman } = await import("../domain/money.js");
+          parts.push(`${injBaseToHuman(result.releasedInjBase.toString())} INJ`);
+        }
+        if (result.releasedNgnKobo > 0n) {
+          const { koboToNgnString } = await import("../domain/money.js");
+          parts.push(`NGN ${koboToNgnString(result.releasedNgnKobo)}`);
+        }
+        await ctx.reply(
+          [
+            `✅ Released ${parts.join(" + ")} back to available treasury.`,
+            `Order ${pending.publicId}: ${pending.fromStatus} → ${result.status}.`,
+          ].join("\n"),
+        );
+      } catch (err) {
+        const { friendlyOrderError } = await import("../services/orders.js");
+        await ctx.reply(friendlyOrderError(err));
+      }
+      return;
+    }
+
+    if (!arg) {
+      return ctx.reply(
+        [
+          "Usage: /release <order-id>",
+          "",
+          "Vets a stuck order and shows what it holds. Follow with",
+          "/release confirm to move the reservation back to available.",
+          "",
+          "Tip: /reservations lists orders currently holding funds.",
+        ].join("\n"),
+      );
+    }
+
+    try {
+      const { planRelease } = await import("../services/admin-release.js");
+      const plan = await planRelease(arg);
+      pendingReleases.set(ctx.from.id, {
+        publicId: plan.order.publicId,
+        fromStatus: plan.order.status,
+      });
+
+      const lines = [
+        `Order: ${plan.order.publicId} (${plan.order.orderType}, ${plan.order.status})`,
+        `Holds: ${plan.heldHuman}`,
+        `Will move: ${plan.order.status} → ${plan.targetStatus}, reservation → available`,
+      ];
+      if (plan.warnings.length > 0) {
+        lines.push("", "⚠️ Warnings:", ...plan.warnings.map((w) => `• ${w}`));
+      }
+      lines.push("", `Send /release confirm to execute.`);
+      await ctx.reply(lines.join("\n"));
+    } catch (err) {
+      const { friendlyOrderError } = await import("../services/orders.js");
+      await ctx.reply(friendlyOrderError(err));
+    }
+  });
+
+  // Admin: /reservations — list open orders currently holding treasury funds.
+  bot.command("reservations", async (ctx) => {
+    if (!ctx.from || !isAdmin(ctx.from.id)) {
+      return ctx.reply("Not authorized.");
+    }
+
+    const { BUY_RESERVED, SELL_RESERVED } = await import("../services/admin-release.js");
+    const [buyHolders, sellHolders] = await Promise.all([
+      prisma.order.findMany({
+        where: { orderType: "BUY", status: { in: [...BUY_RESERVED] } },
+        select: { publicId: true, status: true, injAmountBase: true, paymentWindowEndsAt: true },
+        orderBy: { createdAt: "asc" },
+        take: 15,
+      }),
+      prisma.order.findMany({
+        where: { orderType: "SELL", status: { in: [...SELL_RESERVED] } },
+        select: { publicId: true, status: true, ngnAmountKobo: true, feeKobo: true },
+        orderBy: { createdAt: "asc" },
+        take: 15,
+      }),
+    ]);
+
+    const { injBaseToHuman, koboToNgnString } = await import("../domain/money.js");
+    const lines: string[] = ["Reserved Treasury", ""];
+
+    if (buyHolders.length === 0 && sellHolders.length === 0) {
+      lines.push("No open orders hold reservations.");
+    } else {
+      if (buyHolders.length > 0) {
+        lines.push(`INJ (${buyHolders.length}):`);
+        for (const o of buyHolders) {
+          lines.push(`  ${o.publicId} | ${o.status} | ${injBaseToHuman(o.injAmountBase)} INJ`);
+        }
+      }
+      if (sellHolders.length > 0) {
+        lines.push(`NGN (${sellHolders.length}):`);
+        for (const o of sellHolders) {
+          lines.push(
+            `  ${o.publicId} | ${o.status} | NGN ${koboToNgnString(BigInt(o.ngnAmountKobo) - BigInt(o.feeKobo))}`,
+          );
+        }
+      }
+      lines.push("", "Release a dead order with /release <order-id>.");
+    }
+
+    await ctx.reply(lines.join("\n"));
   });
 
   bot.command("admin", async (ctx) => {

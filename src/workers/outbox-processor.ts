@@ -79,7 +79,7 @@ async function processFlwTransfer(job: any): Promise<void> {
     // poller path re-checks FLW by reference on every retry, so terminal
     // states are eventually picked up even if this webhook was missed.
   ) {
-    await completePayoutFromWebhook(transferRef, status, flwTransferId);
+    await completePayoutFromWebhook(transferRef, status.toLowerCase(), flwTransferId);
   } else {
     log.info({ jobId: job.id, status }, "Transfer webhook non-terminal status; ignoring");
   }

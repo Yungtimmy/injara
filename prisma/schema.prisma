@@ -367,7 +367,8 @@ model ChainCursor {
 
 /// Single-row state for the low NGN pool admin alert (cooldown persistence).
 model NGNPoolAlertState {
-  id            Int       @id @default(1)
-  lastAlertedAt DateTime? @map("last_alerted_at")
+  id                Int       @id @default(1)
+  lastAlertedAt     DateTime? @map("last_alerted_at")
+  reservedAlertedAt DateTime? @map("reserved_alerted_at")
   @@map("ngn_pool_alert_state")
 }

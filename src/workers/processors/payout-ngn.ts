@@ -166,7 +166,10 @@ export async function completePayoutFromWebhook(
     where: { id: payout.orderId },
   });
 
-  if (status === "successful") {
+  // Webhooks send "SUCCESSFUL"; the REST lookup sends "successful".
+  // Anything else that reached this function is a terminal failure.
+  const normalized = status.toLowerCase();
+  if (normalized === "successful") {
     await completePayout(order, payout.id);
     return;
   }

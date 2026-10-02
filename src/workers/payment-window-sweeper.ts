@@ -6,6 +6,22 @@ import { isSuccessfulBuyCharge } from "../domain/money.js";
 
 const log = childLogger({ worker: "payment-window-sweeper" });
 
+/**
+ * Verify-failure budget per order (module-level, reset when the loop re-reads
+ * orders). A payment-window expiry MUST eventually take effect even when the
+ * Flutterwave verify call keeps throwing — otherwise an FLW outage strands the
+ * order (and its INJ reservation) in AWAITING_PAYMENT forever and the treasury
+ * leaks reserved inventory. After this many failed verifies past the window,
+ * the order is expired with a conservative "no payment seen" assumption.
+ *
+ * The order-machine allows EXPIRED -> MANUAL_REVIEW, so a charge FLW quietly
+ * completed during the outage can still be remediated by an operator (or the
+ * late-payment path in the webhook processor) without touching the ledger by
+ * hand. A successful/expiring charge is rarer than a guaranteed deadlock.
+ */
+const VERIFY_FAILURE_BUDGET = 3;
+const verifyFailures = new Map<string, number>();
+
 export async function runPaymentWindowSweeper(): Promise<void> {
   const POLL_INTERVAL = 15_000;
 
@@ -22,6 +38,13 @@ export async function runPaymentWindowSweeper(): Promise<void> {
         },
       });
 
+      // Prune failure-budget entries for orders that left the windowed set
+      // (confirmed/expired by another path) so the map cannot grow unbounded.
+      const activeIds = new Set(orders.map((o: { id: string }) => o.id));
+      for (const id of verifyFailures.keys()) {
+        if (!activeIds.has(id)) verifyFailures.delete(id);
+      }
+
       for (const order of orders) {
         await processOrder(order, env);
       }
@@ -33,7 +56,7 @@ export async function runPaymentWindowSweeper(): Promise<void> {
   }
 }
 
-async function processOrder(order: any, env: any): Promise<void> {
+export async function processOrder(order: any, env: any): Promise<void> {
   const now = new Date();
   const windowEnd = order.paymentWindowEndsAt;
 
@@ -45,7 +68,37 @@ async function processOrder(order: any, env: any): Promise<void> {
 
   const { verifyByReference } = await import("../services/flutterwave.js");
 
-  const verifyResult = await verifyByReference(order.paymentReference);
+  let verifyResult: Awaited<ReturnType<typeof verifyByReference>>;
+  try {
+    verifyResult = await verifyByReference(order.paymentReference);
+  } catch (err) {
+    // FLW unreachable/5xx: do NOT expire on the first failure — the charge may
+    // have succeeded and a false expiry is worse than a short delay. But after
+    // the budget is exhausted, expire anyway so the INJ reservation is
+    // released and the order stops blocking the one-open-order rule.
+    const failures = (verifyFailures.get(order.id) ?? 0) + 1;
+    verifyFailures.set(order.id, failures);
+
+    if (failures < VERIFY_FAILURE_BUDGET) {
+      log.warn(
+        { err, orderId: order.id, failures },
+        "FLW verify failed for expired payment window; will retry",
+      );
+      return;
+    }
+
+    // Last real verify attempt already spent: expire based on what we know
+    // locally (paymentWindowEndsAt long past, no confirmed charge).
+    log.warn(
+      { err, orderId: order.id },
+      "FLW verify kept failing past the payment window; expiring with local evidence",
+    );
+    verifyFailures.delete(order.id);
+    await expireOrder(order);
+    return;
+  }
+
+  verifyFailures.delete(order.id);
 
   if (isSuccessfulBuyCharge(verifyResult, order)) {
     log.info({ orderId: order.id }, "Sweeper found successful charge");

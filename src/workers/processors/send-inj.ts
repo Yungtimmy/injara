@@ -214,6 +214,30 @@ async function completeSend(
       },
     ], "send");
 
+    // The INJ actually left the treasury on-chain, so the accept-time
+    // reservation is now consumed. Without this decrement reservedInjBase
+    // stays inflated forever and `availableInj()` under-reports what the
+    // treasury can sell (funds appear "stuck in reserved INJ"). Serialize
+    // with the other reservation mutators (accept/cancel/sweep) via the
+    // treasury row lock, and clamp at zero like every release path.
+    await tx.$executeRaw`SELECT id FROM treasury WHERE id = 1 FOR UPDATE`;
+    const treasury = await tx.treasuryState.findUnique({ where: { id: 1 } });
+    if (treasury) {
+      const currentReserved = BigInt(treasury.reservedInjBase);
+      const amount = BigInt(order.injAmountBase);
+      if (currentReserved < amount) {
+        log.warn(
+          { orderId: order.id, reserved: currentReserved.toString(), amount: amount.toString() },
+          "reservedInjBase below expected value at send completion; clamping to zero",
+        );
+      }
+      const newReserved = currentReserved > amount ? currentReserved - amount : 0n;
+      await tx.treasuryState.update({
+        where: { id: 1 },
+        data: { reservedInjBase: newReserved.toString() },
+      });
+    }
+
     await tx.outboxJob.create({
       data: {
         kind: "notify-buy-complete",
@@ -224,6 +248,6 @@ async function completeSend(
 
   log.info(
     { orderId: order.id, publicId: order.publicId, txHash },
-    "INJ sent successfully",
+    "INJ sent successfully; INJ reservation released",
   );
 }

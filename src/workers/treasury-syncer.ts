@@ -1,5 +1,6 @@
 import { syncTreasuryInj, syncTreasuryNgn } from "../services/treasury.js";
 import { checkNgnPoolAlert } from "../services/ngn-pool-alert.js";
+import { checkReservedStuckAlert } from "../services/reserved-stuck-alert.js";
 import { notifyAdmin } from "../services/notifications.js";
 import { getEnv } from "../config/env.js";
 import { childLogger } from "../utils/logger.js";
@@ -41,6 +42,15 @@ export async function runTreasurySyncer(): Promise<void> {
       await checkNgnPoolAlert(notifyAdmin);
     } catch (err) {
       log.error({ err }, "NGN pool alert check error");
+    }
+
+    // Stuck-reservation alert: orders holding INJ/NGN well past their
+    // quote/payment/deposit window mean a sweeper or unreserve path failed.
+    // Same quiet-failure contract as the pool alert.
+    try {
+      await checkReservedStuckAlert(notifyAdmin);
+    } catch (err) {
+      log.error({ err }, "Reserved-stuck alert check error");
     }
 
     await new Promise((resolve) => setTimeout(resolve, SYNC_INTERVAL));

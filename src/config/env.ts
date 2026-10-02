@@ -78,6 +78,13 @@ const envSchema = z.object({
   // Minimum seconds between repeated low-pool alerts so a stuck pool doesn't
   // spam the admin chat. Default 6h.
   NGN_POOL_ALERT_COOLDOWN_SEC: z.coerce.number().int().default(21_600),
+  // Alert (Telegram admin) when an order holds a treasury reservation longer
+  // than this many minutes past its quote/payment/deposit window — the
+  // "funds stuck in reserved INJ/NGN" early warning. Set negative to disable.
+  // Default 60 min.
+  RESERVED_STUCK_ALERT_MIN: z.coerce.number().int().default(60),
+  // Minimum seconds between repeated stuck-reservation alerts. Default 2h.
+  RESERVED_STUCK_ALERT_COOLDOWN_SEC: z.coerce.number().int().default(7_200),
 
   MAINTENANCE_MODE: z.string().default("false").transform((v) => v === "true"),
   BUY_ENABLED: z.string().default("true").transform((v) => v === "true"),
