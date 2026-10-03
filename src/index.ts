@@ -8,7 +8,9 @@ import { flutterwaveWebhook } from "./http/routes/webhooks/flutterwave.js";
 import { paymentsCallback } from "./http/routes/payments-callback.js";
 import { telegramRoute } from "./http/routes/telegram.js";
 import { createBot } from "./bot/bot.js";
+import { runTelegramPolling } from "./bot/polling.js";
 import { setBot } from "./services/notifications.js";
+import { flushLogAndExit, installProcessErrorHandlers } from "./utils/process-errors.js";
 import { runOutboxProcessor } from "./workers/outbox-processor.js";
 import { runPaymentWindowSweeper } from "./workers/payment-window-sweeper.js";
 import { runQuoteSweeper } from "./workers/quote-sweeper.js";
@@ -42,6 +44,13 @@ async function startApp(env: ReturnType<typeof getEnv>) {
   const bot = createBot() as any;
   setBot(bot);
 
+  // Middleware failures must be logged and swallowed. grammY's default
+  // handler prints to console, stops polling, and rethrows — which kills
+  // the process when the start() promise is rejected.
+  bot.catch((err: unknown) => {
+    log.error({ err }, "Telegram update handler failed");
+  });
+
   await app.register((instance) => telegramRoute(instance, bot));
 
   const port = parseInt(process.env.PORT ?? "3000", 10);
@@ -64,9 +73,9 @@ async function startApp(env: ReturnType<typeof getEnv>) {
     .catch((err: unknown) => log.warn({ err }, "setMyCommands failed (non-fatal)"));
 
   if (env.TELEGRAM_MODE === "polling") {
-    bot.start({
-      onStart: () => log.info("Bot started with polling"),
-    });
+    // Holds the process open. 409/transient failures retry inside
+    // runTelegramPolling; a rejected token throws and main() exits.
+    await runTelegramPolling(bot, { log });
   } else {
     const webhookUrl = `${env.PUBLIC_BASE_URL}/telegram/webhook`;
     await bot.api.setWebhook(webhookUrl, {
@@ -128,6 +137,8 @@ async function startWorker(env: ReturnType<typeof getEnv>) {
   await Promise.all(processors.map(([name, fn]) => superviseWorker(name, fn)));
 }
 
+installProcessErrorHandlers(process, log);
+
 process.on("SIGTERM", async () => {
   log.info("SIGTERM received, shutting down");
   await prisma.$disconnect();
@@ -144,5 +155,5 @@ process.on("SIGINT", async () => {
 
 main().catch((err) => {
   log.error({ err }, "Fatal error");
-  process.exit(1);
+  flushLogAndExit(log, (code) => process.exit(code), 1);
 });
