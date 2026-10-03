@@ -1,5 +1,37 @@
 import { z } from "zod";
 
+function blankToUndefined(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const raw = String(value).trim();
+  return raw === "" ? undefined : raw;
+}
+
+/** http(s) proxy URL. Error text never echoes the value (it contains the password). */
+function optionalProxyUrl(name: string) {
+  return z.preprocess(
+    blankToUndefined,
+    z
+      .string()
+      .optional()
+      .superRefine((value, ctx) => {
+        if (value === undefined) return;
+        let parsed: URL;
+        try {
+          parsed = new URL(value);
+        } catch {
+          ctx.addIssue({ code: "custom", message: `${name} must be an http(s) URL` });
+          return;
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          ctx.addIssue({ code: "custom", message: `${name} must use http or https` });
+        }
+        if (!parsed.hostname) {
+          ctx.addIssue({ code: "custom", message: `${name} must include a host` });
+        }
+      }),
+  );
+}
+
 const envSchema = z.object({
   PROCESS_ROLE: z.enum(["app", "worker"]).default("app"),
   WORKER_SEND_ENABLED: z.string().default("false").transform((v) => v === "true"),
@@ -27,6 +59,11 @@ const envSchema = z.object({
   FLW_SECRET_KEY: z.string().default(""),
   FLW_SECRET_HASH: z.string().default(""),
   FLW_ENV: z.enum(["sandbox", "live"]).default("sandbox"),
+  // Optional HTTP proxy for Flutterwave API calls only. Blank is unset.
+  // FLW_PROXY_URL wins over FIXIE_URL (Fixie's default variable name).
+  // Format: http://user:pass@host:port
+  FLW_PROXY_URL: optionalProxyUrl("FLW_PROXY_URL"),
+  FIXIE_URL: optionalProxyUrl("FIXIE_URL"),
 
   COINGECKO_API_KEY: z.string().default(""),
   COINGECKO_BASE_URL: z
@@ -96,9 +133,40 @@ export type Env = z.infer<typeof envSchema>;
 
 let _env: Env | null = null;
 
+function proxySecrets(source: NodeJS.ProcessEnv): string[] {
+  return [source.FLW_PROXY_URL, source.FIXIE_URL].filter(
+    (value): value is string => typeof value === "string" && value.length > 0,
+  );
+}
+
+function publicEnvError(err: z.ZodError, secrets: string[]): Error {
+  let text = err.issues
+    .map((issue) => {
+      const path = issue.path.length > 0 ? issue.path.join(".") : "env";
+      return `${path}: ${issue.message}`;
+    })
+    .join("; ");
+  for (const secret of secrets) {
+    text = text.split(secret).join("[redacted]");
+  }
+  text = text.replace(/\/\/[^\s/@]+:[^\s/@]+@/g, "//[redacted]@");
+  return new Error(`Invalid environment: ${text}`);
+}
+
+export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
+  const parsed = envSchema.safeParse(source);
+  if (parsed.success) return parsed.data;
+  const secrets = proxySecrets(source);
+  const blob = `${parsed.error.message}\n${JSON.stringify(parsed.error.issues)}`;
+  if (secrets.some((secret) => blob.includes(secret))) {
+    throw publicEnvError(parsed.error, secrets);
+  }
+  throw parsed.error;
+}
+
 export function getEnv(): Env {
   if (!_env) {
-    _env = envSchema.parse(process.env);
+    _env = loadEnv(process.env);
   }
   return _env;
 }

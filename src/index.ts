@@ -11,6 +11,7 @@ import { createBot } from "./bot/bot.js";
 import { runTelegramPolling } from "./bot/polling.js";
 import { setBot } from "./services/notifications.js";
 import { flushLogAndExit, installProcessErrorHandlers } from "./utils/process-errors.js";
+import { logFlutterwaveProxy } from "./services/flw-proxy.js";
 import { runOutboxProcessor } from "./workers/outbox-processor.js";
 import { runPaymentWindowSweeper } from "./workers/payment-window-sweeper.js";
 import { runQuoteSweeper } from "./workers/quote-sweeper.js";
@@ -25,6 +26,7 @@ async function main() {
   const env = getEnv();
 
   log.info({ role: env.PROCESS_ROLE }, "Starting Injara");
+  logFlutterwaveProxy(log, env);
 
   await connectRedis();
 
