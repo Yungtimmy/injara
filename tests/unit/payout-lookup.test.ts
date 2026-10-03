@@ -88,6 +88,76 @@ describe("lookupTransfersStrict", () => {
     );
     await expect(lookupTransfersStrict(base)).resolves.toEqual({ result: "none" });
   });
+
+  it("treats a multi-page transfer list as unknown", async () => {
+    flwFetch.mockResolvedValueOnce(
+      httpResponse(200, JSON.stringify({
+        status: "success",
+        meta: { page_info: { total: 20, current_page: 1, total_pages: 2 } },
+        data: [],
+      })),
+    );
+    await expect(lookupTransfersStrict("ref")).resolves.toEqual({
+      result: "error",
+      reason: "transfer list has 2 pages",
+    });
+
+    flwFetch.mockResolvedValueOnce(
+      httpResponse(200, JSON.stringify({
+        status: "success",
+        meta: { page_info: { total: 5, current_page: 1, total_pages: 1 } },
+        data: [{ id: 1, reference: "other", status: "successful" }],
+      })),
+    );
+    await expect(lookupTransfersStrict("ref")).resolves.toEqual({
+      result: "error",
+      reason: "transfer list total 5 exceeds 1 returned rows",
+    });
+  });
+
+  it("treats a row with a missing or empty reference as unknown", async () => {
+    flwFetch.mockResolvedValueOnce(
+      httpResponse(200, JSON.stringify({
+        status: "success",
+        meta: { page_info: { total: 1, current_page: 1, total_pages: 1 } },
+        data: [{ id: 1, status: "successful" }],
+      })),
+    );
+    await expect(lookupTransfersStrict("ref")).resolves.toEqual({
+      result: "error",
+      reason: "transfer row missing reference",
+    });
+
+    flwFetch.mockResolvedValueOnce(
+      httpResponse(200, JSON.stringify({
+        status: "success",
+        meta: { page_info: { total: 2, current_page: 1, total_pages: 1 } },
+        data: [
+          { id: 1, reference: "ref", status: "successful" },
+          { id: 2, reference: "  ", status: "successful" },
+        ],
+      })),
+    );
+    await expect(lookupTransfersStrict("ref")).resolves.toEqual({
+      result: "error",
+      reason: "transfer row missing reference",
+    });
+  });
+
+  it("accepts a single complete page whose rows all have references", async () => {
+    flwFetch.mockResolvedValue(
+      httpResponse(200, JSON.stringify({
+        status: "success",
+        meta: { page_info: { total: 1, current_page: 1, total_pages: 1 } },
+        data: [{ id: 42, reference: "ref", status: "successful" }],
+      })),
+    );
+    const lookup = await lookupTransfersStrict("ref");
+    expect(lookup).toEqual({
+      result: "found",
+      transfers: [{ id: 42, reference: "ref", status: "successful" }],
+    });
+  });
 });
 
 describe("interpretTransferLookups", () => {
