@@ -1,0 +1,188 @@
+import { ProxyAgent, fetch as undiciFetch } from "undici";
+import { getEnv } from "../config/env.js";
+import { childLogger } from "../utils/logger.js";
+
+const log = childLogger({ service: "flutterwave-proxy" });
+
+const FLUTTERWAVE_HOST = "api.flutterwave.com";
+const IP_ECHO_URL = "https://api.ipify.org?format=json";
+
+export type FlutterwaveProxyEnv = {
+  FLW_PROXY_URL?: string | undefined;
+  FIXIE_URL?: string | undefined;
+};
+
+export type FlutterwaveProxyStatus =
+  | { enabled: false; host: null }
+  | { enabled: true; host: string };
+
+type FetchInit = {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+};
+
+export type FlwHttpResponse = {
+  ok: boolean;
+  status: number;
+  json: () => Promise<unknown>;
+  text: () => Promise<string>;
+};
+
+let cachedAgent: { url: string; agent: ProxyAgent } | undefined;
+
+/** Drop the cached agent. Tests use this; production keeps one agent per URL. */
+export function resetFlutterwaveProxyAgent(): void {
+  cachedAgent = undefined;
+}
+
+function nonempty(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+/** FLW_PROXY_URL wins. FIXIE_URL is Fixie's default variable. Blank means unset. */
+export function resolveFlutterwaveProxyUrl(env: FlutterwaveProxyEnv): string | undefined {
+  return nonempty(env.FLW_PROXY_URL) ?? nonempty(env.FIXIE_URL);
+}
+
+export function describeFlutterwaveProxy(env: FlutterwaveProxyEnv): FlutterwaveProxyStatus {
+  const proxyUrl = resolveFlutterwaveProxyUrl(env);
+  if (!proxyUrl) return { enabled: false, host: null };
+  return { enabled: true, host: new URL(proxyUrl).hostname };
+}
+
+export function logFlutterwaveProxy(
+  logger: { info: (obj: object, msg: string) => void },
+  env: FlutterwaveProxyEnv,
+): void {
+  const status = describeFlutterwaveProxy(env);
+  if (status.enabled) {
+    logger.info({ host: status.host }, "Flutterwave proxy enabled");
+    return;
+  }
+  logger.info({ host: null }, "Flutterwave proxy disabled");
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function redactSecrets(text: string, proxyUrl: string | undefined): string {
+  let out = text;
+  if (proxyUrl) {
+    let host = "proxy";
+    let port = "";
+    let user = "";
+    let pass = "";
+    try {
+      const parsed = new URL(proxyUrl);
+      host = parsed.hostname || host;
+      port = parsed.port ? `:${parsed.port}` : "";
+      user = safeDecode(parsed.username);
+      pass = safeDecode(parsed.password);
+    } catch {
+      host = "proxy";
+    }
+    out = out.split(proxyUrl).join(`http://[redacted]@${host}${port}`);
+    if (user && pass) {
+      out = out.split(`${user}:${pass}`).join("[redacted]");
+      const basic = Buffer.from(`${user}:${pass}`).toString("base64");
+      if (basic.length >= 8) out = out.split(basic).join("[redacted]");
+    }
+    if (user.length >= 4) {
+      out = out.split(`${user}@`).join("[redacted]@");
+      out = out.split(`${user}:`).join("[redacted]:");
+    }
+    if (pass.length >= 4) out = out.split(pass).join("[redacted]");
+  }
+  return out.replace(/\/\/[^\s/@]+:[^\s/@]+@/g, "//[redacted]@");
+}
+
+export function redactProxyError(err: unknown, proxyUrl: string | undefined, seen = new Set<unknown>()): Error {
+  if (err && typeof err === "object") {
+    if (seen.has(err)) return new Error("Circular error");
+    seen.add(err);
+  }
+  if (!(err instanceof Error)) {
+    return new Error(redactSecrets(String(err), proxyUrl));
+  }
+  const clean = new Error(redactSecrets(err.message, proxyUrl));
+  clean.name = err.name;
+  if (typeof err.stack === "string") {
+    clean.stack = redactSecrets(err.stack, proxyUrl);
+  }
+  if (err instanceof AggregateError) {
+    clean.cause = err.errors.map((item) => redactProxyError(item, proxyUrl, seen));
+    return clean;
+  }
+  if (err.cause !== undefined) {
+    clean.cause = redactProxyError(err.cause, proxyUrl, seen);
+  }
+  return clean;
+}
+
+function proxyAgent(url: string): ProxyAgent {
+  if (cachedAgent?.url === url) return cachedAgent.agent;
+  const agent = new ProxyAgent(url);
+  cachedAgent = { url, agent };
+  return agent;
+}
+
+function assertFlutterwaveHost(url: string): void {
+  const host = new URL(url).hostname;
+  if (host !== FLUTTERWAVE_HOST) {
+    throw new Error(`Refusing to send non-Flutterwave request through the Flutterwave proxy (${host})`);
+  }
+}
+
+async function fetchUsingProxy(
+  url: string,
+  init: FetchInit | undefined,
+  proxyUrl: string | undefined,
+): Promise<FlwHttpResponse> {
+  try {
+    if (!proxyUrl) {
+      return await fetch(url, init);
+    }
+    // Per-request dispatcher. Do not call setGlobalDispatcher or set HTTP(S)_PROXY.
+    // ProxyAgent tunnels HTTPS with CONNECT.
+    return await undiciFetch(url, {
+      ...init,
+      dispatcher: proxyAgent(proxyUrl),
+    });
+  } catch (err) {
+    throw redactProxyError(err, proxyUrl);
+  }
+}
+
+/** Flutterwave API calls only. Direct when no proxy is configured. */
+export async function flwFetch(url: string, init?: FetchInit): Promise<FlwHttpResponse> {
+  assertFlutterwaveHost(url);
+  const proxyUrl = resolveFlutterwaveProxyUrl(getEnv());
+  return fetchUsingProxy(url, init, proxyUrl);
+}
+
+/**
+ * One IP-echo request through the Flutterwave proxy. Returns null when the
+ * proxy is unset or the probe fails. Never throws the proxy URL.
+ */
+export async function probeFlutterwaveProxyEgressIp(): Promise<string | null> {
+  const env = getEnv();
+  const proxyUrl = resolveFlutterwaveProxyUrl(env);
+  if (!proxyUrl) return null;
+  try {
+    const response = await fetchUsingProxy(IP_ECHO_URL, { signal: AbortSignal.timeout(8_000) }, proxyUrl);
+    const body = (await response.json()) as { ip?: string };
+    return body.ip ?? null;
+  } catch (err) {
+    log.warn({ err: redactProxyError(err, proxyUrl) }, "Flutterwave proxy egress probe failed");
+    return null;
+  }
+}

@@ -36,6 +36,9 @@ export async function runPaymentWindowSweeper(): Promise<void> {
           status: { in: ["AWAITING_PAYMENT", "PAYMENT_RECEIVED"] },
           paymentWindowEndsAt: { not: null },
         },
+        // notifyOrderExpired reads order.user.telegramId. Without this include
+        // Prisma omits the relation and the expiry message throws.
+        include: { user: true },
       });
 
       // Prune failure-budget entries for orders that left the windowed set
@@ -252,8 +255,43 @@ async function expireOrder(order: any): Promise<void> {
     await disablePaymentLink(order.paymentLink);
   }
 
-  const { notifyOrderExpired } = await import("../services/notifications.js");
-  await notifyOrderExpired(order);
+  // The expiry transaction has already committed. A missing user or a
+  // Telegram failure must not throw back into the sweeper loop (that used
+  // to abort the rest of the batch) and must not roll anything back.
+  try {
+    await sendExpiryNotification(order);
+  } catch (err) {
+    log.error({ err, orderId: order.id }, "Failed to send order-expiry notification");
+  }
 
   log.info({ orderId: order.id, publicId: order.publicId }, "Order expired");
+}
+
+async function sendExpiryNotification(order: {
+  id: string;
+  publicId: string;
+  user?: { telegramId?: string | null } | null;
+}): Promise<void> {
+  let notice: {
+    id: string;
+    publicId: string;
+    user?: { telegramId?: string | null } | null;
+  } = order;
+  if (!order.user?.telegramId) {
+    const full = await prisma.order.findUnique({
+      where: { id: order.id },
+      include: { user: true },
+    });
+    if (!full?.user?.telegramId) {
+      log.warn(
+        { orderId: order.id, publicId: order.publicId },
+        "Order expired but user is missing; skipping expiry notification",
+      );
+      return;
+    }
+    notice = full;
+  }
+
+  const { notifyOrderExpired } = await import("../services/notifications.js");
+  await notifyOrderExpired(notice);
 }

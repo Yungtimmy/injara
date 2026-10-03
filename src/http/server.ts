@@ -2,6 +2,7 @@ import Fastify from "fastify";
 import { prisma } from "../db/prisma.js";
 import { getRedis } from "../redis/client.js";
 import { getEnv } from "../config/env.js";
+import { describeFlutterwaveProxy, probeFlutterwaveProxyEgressIp } from "../services/flw-proxy.js";
 
 export async function buildServer() {
   const app = Fastify({
@@ -21,6 +22,8 @@ export async function buildServer() {
     }
     let egress: string | null = null;
     try {
+      // Direct egress. Do not pass a proxy dispatcher here — only Flutterwave
+      // traffic (and the labelled probe below) may use the static-IP proxy.
       const res = await fetch("https://api.ipify.org?format=json", {
         signal: AbortSignal.timeout(8000),
       });
@@ -28,7 +31,17 @@ export async function buildServer() {
     } catch {
       egress = null;
     }
-    return { egressIp: egress, requestIp: req.ip };
+    const proxy = describeFlutterwaveProxy(env);
+    const flwProxyEgressIp = proxy.enabled ? await probeFlutterwaveProxyEgressIp() : null;
+    return {
+      egressIp: egress,
+      requestIp: req.ip,
+      flutterwaveProxy: {
+        enabled: proxy.enabled,
+        host: proxy.host,
+        egressIp: flwProxyEgressIp,
+      },
+    };
   });
 
   app.get("/readyz", async (_req, reply) => {

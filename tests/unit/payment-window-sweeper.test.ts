@@ -11,6 +11,10 @@ const m = vi.hoisted(() => {
   const txTreasuryFindUnique = vi.fn();
   const txTreasuryUpdate = vi.fn();
   const postTx = vi.fn();
+  const orderFindUnique = vi.fn();
+  const logInfo = vi.fn();
+  const logWarn = vi.fn();
+  const logError = vi.fn();
 
   const tx = {
     order: { update: txOrderUpdate, updateMany: txOrderUpdateMany },
@@ -20,7 +24,7 @@ const m = vi.hoisted(() => {
   };
 
   const prisma = {
-    order: { update: vi.fn(), updateMany: vi.fn() },
+    order: { update: vi.fn(), updateMany: vi.fn(), findUnique: orderFindUnique },
     $transaction: vi.fn(async (cb: (t: unknown) => unknown) => cb(tx)),
   };
 
@@ -35,6 +39,10 @@ const m = vi.hoisted(() => {
     txTreasuryFindUnique,
     txTreasuryUpdate,
     postTx,
+    orderFindUnique,
+    logInfo,
+    logWarn,
+    logError,
     prisma,
   };
 });
@@ -49,7 +57,12 @@ vi.mock("../../src/services/notifications.js", () => ({
   notifyOrderExpired: m.notifyOrderExpired,
 }));
 vi.mock("../../src/utils/logger.js", () => ({
-  childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
+  childLogger: () => ({
+    info: m.logInfo,
+    warn: m.logWarn,
+    error: m.logError,
+    debug: vi.fn(),
+  }),
 }));
 
 import { processOrder } from "../../src/workers/payment-window-sweeper.js";
@@ -71,6 +84,7 @@ const makeOrder = (overrides: Record<string, unknown> = {}) => ({
   injAmountBase: "1500000000000000000", // 1.5 INJ
   ngnAmountKobo: 1_292_868n,
   feeKobo: 25_350n,
+  user: { id: "user_1", telegramId: "12345" },
   ...overrides,
 });
 
@@ -90,6 +104,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   m.txOrderUpdateMany.mockResolvedValue({ count: 1 });
   m.txTreasuryFindUnique.mockResolvedValue({ id: 1, reservedInjBase: "3000000000000000000" });
+  m.orderFindUnique.mockResolvedValue(null);
 });
 
 describe("processOrder (payment window expiry)", () => {
@@ -111,7 +126,13 @@ describe("processOrder (payment window expiry)", () => {
       data: { reservedInjBase: "1500000000000000000" },
     });
     expect(m.disablePaymentLink).toHaveBeenCalledWith("https://flw.example/link");
-    expect(m.notifyOrderExpired).toHaveBeenCalledTimes(1);
+    expect(m.notifyOrderExpired).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "order_1",
+        user: expect.objectContaining({ telegramId: "12345" }),
+      }),
+    );
+    expect(m.orderFindUnique).not.toHaveBeenCalled();
   });
 
   it("confirms a successful charge instead of expiring (no reservation release)", async () => {
@@ -195,6 +216,77 @@ describe("processOrder (payment window expiry)", () => {
       }),
     );
     expect(m.txOrderUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("reloads the user when the sweeper row did not include one", async () => {
+    m.verifyByReference.mockResolvedValue(verifyOk({ status: "failed" }));
+    m.orderFindUnique.mockResolvedValue({
+      id: "order_1",
+      publicId: "BUY-20261001-AAAA",
+      user: { id: "user_1", telegramId: "999" },
+    });
+
+    await processOrder(makeOrder({ user: null }), ENV);
+
+    expect(m.orderFindUnique).toHaveBeenCalledWith({
+      where: { id: "order_1" },
+      include: { user: true },
+    });
+    expect(m.notifyOrderExpired).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user: expect.objectContaining({ telegramId: "999" }),
+      }),
+    );
+  });
+
+  it("expires without throwing when the user cannot be loaded", async () => {
+    m.verifyByReference.mockResolvedValue(verifyOk({ status: "failed" }));
+    m.orderFindUnique.mockResolvedValue({ id: "order_1", publicId: "BUY-20261001-AAAA", user: null });
+
+    await expect(processOrder(makeOrder({ user: null }), ENV)).resolves.toBeUndefined();
+
+    expect(m.txOrderUpdateMany).toHaveBeenCalledTimes(1);
+    expect(m.notifyOrderExpired).not.toHaveBeenCalled();
+    expect(m.logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ orderId: "order_1" }),
+      expect.stringContaining("user is missing"),
+    );
+    expect(m.logInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ orderId: "order_1" }),
+      "Order expired",
+    );
+  });
+
+  it("commits expiry even when the expiry notification throws", async () => {
+    m.verifyByReference.mockResolvedValue(verifyOk({ status: "failed" }));
+    m.notifyOrderExpired.mockRejectedValue(new TypeError("Cannot read properties of undefined (reading 'telegramId')"));
+
+    await expect(processOrder(makeOrder(), ENV)).resolves.toBeUndefined();
+
+    expect(m.txOrderUpdateMany).toHaveBeenCalledTimes(1);
+    expect(m.txTreasuryUpdate).toHaveBeenCalled();
+    expect(m.logError).toHaveBeenCalledWith(
+      expect.objectContaining({ orderId: "order_1" }),
+      "Failed to send order-expiry notification",
+    );
+    expect(m.logInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ orderId: "order_1" }),
+      "Order expired",
+    );
+  });
+
+  it("commits expiry when reloading the user throws", async () => {
+    m.verifyByReference.mockResolvedValue(verifyOk({ status: "failed" }));
+    m.orderFindUnique.mockRejectedValue(new Error("db down"));
+
+    await expect(processOrder(makeOrder({ user: null }), ENV)).resolves.toBeUndefined();
+
+    expect(m.txOrderUpdateMany).toHaveBeenCalledTimes(1);
+    expect(m.notifyOrderExpired).not.toHaveBeenCalled();
+    expect(m.logInfo).toHaveBeenCalledWith(
+      expect.objectContaining({ orderId: "order_1" }),
+      "Order expired",
+    );
   });
 
   it("skips the counter write when the treasury row is missing", async () => {

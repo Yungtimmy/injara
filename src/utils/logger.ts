@@ -9,7 +9,20 @@ export const logger = pino({
       ? { target: "pino-pretty", options: { colorize: true } }
       : undefined,
   redact: {
-    paths: ["password", "secret", "key", "token", "authorization", "treasury_private_key", "pii_encryption_key", "pii_blind_index_key"],
+    paths: [
+      "password",
+      "secret",
+      "key",
+      "token",
+      "authorization",
+      "treasury_private_key",
+      "pii_encryption_key",
+      "pii_blind_index_key",
+      "FLW_PROXY_URL",
+      "FIXIE_URL",
+      "*.FLW_PROXY_URL",
+      "*.FIXIE_URL",
+    ],
     censor: "[REDACTED]",
   },
 });

@@ -1,5 +1,6 @@
 import { getEnv } from "../config/env.js";
 import { childLogger } from "../utils/logger.js";
+import { flwFetch } from "./flw-proxy.js";
 
 const log = childLogger({ service: "flutterwave" });
 
@@ -70,7 +71,7 @@ export async function createPaymentLink(args: {
 
   log.info({ txRef: args.txRef, amount: args.amount }, "Creating FLW payment link");
 
-  const response = await fetch(`${FLW_BASE}/payments`, {
+  const response = await flwFetch(`${FLW_BASE}/payments`, {
     method: "POST",
     headers: headers(),
     body: JSON.stringify(payload),
@@ -104,7 +105,7 @@ export interface FlwVerifyResponse {
 }
 
 export async function verifyTransaction(id: number): Promise<FlwVerifyResponse> {
-  const response = await fetch(`${FLW_BASE}/transactions/${id}/verify`, {
+  const response = await flwFetch(`${FLW_BASE}/transactions/${id}/verify`, {
     headers: headers(),
     signal: AbortSignal.timeout(10_000),
   });
@@ -114,7 +115,7 @@ export async function verifyTransaction(id: number): Promise<FlwVerifyResponse> 
 export async function verifyByReference(
   txRef: string,
 ): Promise<FlwVerifyResponse> {
-  const response = await fetch(
+  const response = await flwFetch(
     `${FLW_BASE}/transactions/verify_by_reference?tx_ref=${encodeURIComponent(txRef)}`,
     {
       headers: headers(),
@@ -138,7 +139,7 @@ export async function resolveAccount(
   bankCode: string,
   accountNumber: string,
 ): Promise<FlwAccountResolve> {
-  const response = await fetch(`${FLW_BASE}/accounts/resolve`, {
+  const response = await flwFetch(`${FLW_BASE}/accounts/resolve`, {
     method: "POST",
     headers: headers(),
     body: JSON.stringify({ account_number: accountNumber, account_bank: bankCode }),
@@ -169,7 +170,7 @@ export async function resolveAccount(
  * balance (spendable now) since it backs payouts. Multiply by 100 for kobo.
  */
 export async function getNgnBalanceKobo(): Promise<bigint> {
-  const response = await fetch(`${FLW_BASE}/balances/NGN`, {
+  const response = await flwFetch(`${FLW_BASE}/balances/NGN`, {
     headers: headers(),
     signal: AbortSignal.timeout(10_000),
   });
@@ -213,7 +214,7 @@ export interface FlwBank {
 }
 
 export async function listBanksNG(): Promise<FlwBank[]> {
-  const response = await fetch(`${FLW_BASE}/banks/NG`, {
+  const response = await flwFetch(`${FLW_BASE}/banks/NG`, {
     headers: headers(),
     signal: AbortSignal.timeout(10_000),
   });
@@ -264,7 +265,7 @@ export async function initiateTransfer(args: {
 
   log.info({ reference: args.reference, amount: args.amount }, "Initiating FLW transfer");
 
-  const response = await fetch(`${FLW_BASE}/transfers`, {
+  const response = await flwFetch(`${FLW_BASE}/transfers`, {
     method: "POST",
     headers: headers(),
     body: JSON.stringify(payload),
@@ -290,7 +291,7 @@ export async function initiateTransfer(args: {
 }
 
 export async function getTransferById(id: number): Promise<FlwTransfer> {
-  const response = await fetch(`${FLW_BASE}/transfers/${id}`, {
+  const response = await flwFetch(`${FLW_BASE}/transfers/${id}`, {
     headers: headers(),
     signal: AbortSignal.timeout(10_000),
   });
@@ -304,7 +305,7 @@ export async function getTransferById(id: number): Promise<FlwTransfer> {
 export async function getTransferByReference(
   reference: string,
 ): Promise<FlwTransfer> {
-  const response = await fetch(
+  const response = await flwFetch(
     `${FLW_BASE}/transfers?reference=${encodeURIComponent(reference)}`,
     {
       headers: headers(),
@@ -319,7 +320,7 @@ export async function getTransferByReference(
 }
 
 export async function refundCharge(flwTransactionId: number): Promise<void> {
-  const response = await fetch(`${FLW_BASE}/transactions/${flwTransactionId}/refund`, {
+  const response = await flwFetch(`${FLW_BASE}/transactions/${flwTransactionId}/refund`, {
     method: "POST",
     headers: headers(),
     body: JSON.stringify({ amount: 0 }),
@@ -333,7 +334,7 @@ export async function refundCharge(flwTransactionId: number): Promise<void> {
 
 export async function disablePaymentLink(link: string): Promise<void> {
   try {
-    await fetch(`${FLW_BASE}/payments/link/disable`, {
+    await flwFetch(`${FLW_BASE}/payments/link/disable`, {
       method: "POST",
       headers: headers(),
       body: JSON.stringify({ link }),

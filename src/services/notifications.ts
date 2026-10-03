@@ -68,7 +68,21 @@ export async function notifySellComplete(order: Order & { user: User }): Promise
   await sendMessage(order.user.telegramId, msg);
 }
 
-export async function notifyOrderExpired(order: Order & { user: User }): Promise<void> {
+export async function notifyOrderExpired(
+  order: Pick<Order, "publicId"> & {
+    id?: string;
+    user?: { telegramId?: string | null } | null;
+  },
+): Promise<void> {
+  const telegramId = order.user?.telegramId;
+  if (!telegramId) {
+    log.warn(
+      { orderId: order.id, publicId: order.publicId },
+      "Skipping expiry notification; order user is missing",
+    );
+    return;
+  }
+
   const msg = [
     `Order Expired`,
     ``,
@@ -77,7 +91,7 @@ export async function notifyOrderExpired(order: Order & { user: User }): Promise
     `Your order has expired. If you were debited, please contact support.`,
   ].join("\n");
 
-  await sendMessage(order.user.telegramId, msg);
+  await sendMessage(telegramId, msg);
 }
 
 export async function notifyPaymentReceived(order: Order & { user: User }): Promise<void> {
