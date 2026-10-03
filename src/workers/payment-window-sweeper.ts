@@ -3,6 +3,7 @@ import { getEnv } from "../config/env.js";
 import { childLogger } from "../utils/logger.js";
 import { postTx } from "../services/ledger.js";
 import { isSuccessfulBuyCharge } from "../domain/money.js";
+import { confirmBuyCharge } from "./processors/buy-capture.js";
 
 const log = childLogger({ worker: "payment-window-sweeper" });
 
@@ -105,58 +106,19 @@ export async function processOrder(order: any, env: any): Promise<void> {
 
   if (isSuccessfulBuyCharge(verifyResult, order)) {
     log.info({ orderId: order.id }, "Sweeper found successful charge");
-
-    await prisma.$transaction(async (tx) => {
-      await tx.order.update({
-        where: { id: order.id },
-        data: {
-          status: "PAYMENT_CONFIRMED",
-          flwTransactionId: String(verifyResult.data.id),
-          paymentConfirmedAt: new Date(),
-        },
-      });
-
-      // Same NGN capture postings the webhook processor makes, so the books
-      // record the inflow + fee revenue even when the webhook was missed.
-      // ngnAmountKobo is the full charge; the gross INJ value goes to clearing.
-      const grossKobo = BigInt(order.ngnAmountKobo) - BigInt(order.feeKobo);
-      const bookTxId = `buy_ngn_captured:${order.id}`;
-      await postTx(tx, bookTxId, order.id, [
-        {
-          account: "TREASURY_NGN_FLW",
-          asset: "NGN",
-          amountBase: grossKobo.toString(),
-          direction: "debit",
-        },
-        {
-          account: "USER_CLEARING_NGN",
-          asset: "NGN",
-          amountBase: grossKobo.toString(),
-          direction: "credit",
-        },
-        {
-          account: "TREASURY_NGN_FLW",
-          asset: "NGN",
-          amountBase: order.feeKobo.toString(),
-          direction: "debit",
-        },
-        {
-          account: "FEES_NGN",
-          asset: "NGN",
-          amountBase: order.feeKobo.toString(),
-          direction: "credit",
-        },
-      ], "ngn_capture");
-
-      await tx.outboxJob.create({
-        data: {
-          kind: "send-inj",
-          payload: {
-            orderId: order.id,
-            idempotencyKey: `send:${order.id}`,
-          },
-        },
-      });
+    // Same confirmation as the webhook and the charge-verify sweeper, so the
+    // card allowlist runs here too. A card (or any other non-allowlisted
+    // method) is held and no send-inj job is created.
+    const verifyData = verifyResult.data as {
+      id: number;
+      payment_type?: string;
+      flw_ref?: string;
+    };
+    await confirmBuyCharge(order, {
+      flwTransactionId: String(verifyData.id),
+      paymentType: verifyData.payment_type ?? null,
+      flwRef: verifyData.flw_ref ?? null,
+      paymentMeta: verifyResult.data,
     });
   } else if (verifyResult.data?.status === "pending" || verifyResult.data?.status === "processing") {
     const extensions = order.paymentWindowExtensions ?? 0;

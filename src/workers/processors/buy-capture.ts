@@ -2,7 +2,7 @@ import { prisma } from "../../db/prisma.js";
 import { postTx } from "../../services/ledger.js";
 import { childLogger } from "../../utils/logger.js";
 import { decideCardGuard, readPaymentType } from "../../domain/chargeback.js";
-import { notifyAdminReachable } from "../../services/notifications.js";
+import { notifyAdmin } from "../../services/notifications.js";
 
 const log = childLogger({ processor: "buy-capture" });
 
@@ -131,7 +131,7 @@ export async function confirmBuyCharge(
       { orderId: order.id, publicId: order.publicId, reason },
       "Card guard held the buy; NGN booked, INJ not sent",
     );
-    await notifyAdminReachable(
+    await notifyAdmin(
       [
         `Card guard: ${order.publicId}`,
         `Reason: ${reason}`,

@@ -25,6 +25,7 @@ const m = vi.hoisted(() => {
 
   const prisma = {
     order: { update: vi.fn(), updateMany: vi.fn(), findUnique: orderFindUnique },
+    webhookEvent: { findFirst: vi.fn().mockResolvedValue(null) },
     $transaction: vi.fn(async (cb: (t: unknown) => unknown) => cb(tx)),
   };
 
@@ -55,6 +56,7 @@ vi.mock("../../src/services/flutterwave.js", () => ({
 vi.mock("../../src/services/ledger.js", () => ({ postTx: m.postTx }));
 vi.mock("../../src/services/notifications.js", () => ({
   notifyOrderExpired: m.notifyOrderExpired,
+  notifyAdmin: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("../../src/utils/logger.js", () => ({
   childLogger: () => ({
@@ -135,15 +137,16 @@ describe("processOrder (payment window expiry)", () => {
     expect(m.orderFindUnique).not.toHaveBeenCalled();
   });
 
-  it("confirms a successful charge instead of expiring (no reservation release)", async () => {
-    m.verifyByReference.mockResolvedValue(verifyOk());
+  it("confirms a successful bank transfer instead of expiring (no reservation release)", async () => {
+    m.verifyByReference.mockResolvedValue(verifyOk({ payment_type: "bank_transfer" }));
+    m.txOrderUpdateMany.mockResolvedValue({ count: 1 });
 
     await processOrder(makeOrder(), ENV);
 
-    expect(m.txOrderUpdate).toHaveBeenCalledWith(
+    expect(m.txOrderUpdateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: "order_1" },
-        data: expect.objectContaining({ status: "PAYMENT_CONFIRMED" }),
+        where: expect.objectContaining({ id: "order_1" }),
+        data: expect.objectContaining({ status: "PAYMENT_CONFIRMED", paymentType: "bank_transfer" }),
       }),
     );
     expect(m.txOutboxCreate).toHaveBeenCalledWith(
@@ -151,8 +154,27 @@ describe("processOrder (payment window expiry)", () => {
         data: expect.objectContaining({ kind: "send-inj" }),
       }),
     );
-    expect(m.txOrderUpdateMany).not.toHaveBeenCalled();
     expect(m.txTreasuryUpdate).not.toHaveBeenCalled();
+  });
+
+  it("holds a card payment from a user who was not offered card and does not send INJ", async () => {
+    m.verifyByReference.mockResolvedValue(verifyOk({ payment_type: "card" }));
+    m.txOrderUpdateMany.mockResolvedValue({ count: 1 });
+
+    await processOrder(makeOrder({ cardAllowed: false }), ENV);
+
+    expect(m.txOrderUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: "MANUAL_REVIEW",
+          failureReason: "card payment on non-card order",
+        }),
+      }),
+    );
+    expect(m.postTx).toHaveBeenCalled();
+    expect(m.txOutboxCreate).not.toHaveBeenCalled();
+    expect(m.txTreasuryUpdate).not.toHaveBeenCalled();
+    expect(m.notifyOrderExpired).not.toHaveBeenCalled();
   });
 
   it("does NOT expire when FLW verify throws on the first attempts (budget)", async () => {

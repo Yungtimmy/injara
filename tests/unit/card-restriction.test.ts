@@ -89,9 +89,10 @@ describe("new-user card restriction", () => {
     ).toBe(false);
   });
 
-  it("sends bank transfer and USSD through, and holds card or an unknown method", () => {
+  it("allows only bank transfer and USSD, plus card when the checkout was unlocked", () => {
     expect(normalizePaymentType("banktransfer")).toBe("bank_transfer");
     expect(normalizePaymentType("bank_transfer")).toBe("bank_transfer");
+    expect(normalizePaymentType("USSD")).toBe("ussd");
     expect(
       decideCardGuard({ cardAllowed: false, paymentType: "bank_transfer" }),
     ).toEqual({ action: "fulfill" });
@@ -113,6 +114,12 @@ describe("new-user card restriction", () => {
       action: "hold",
       reason: "payment_type missing",
     });
+    for (const paymentType of ["applepay", "googlepay", "mobilemoney", "account"]) {
+      expect(decideCardGuard({ cardAllowed: true, paymentType })).toEqual({
+        action: "hold",
+        reason: `payment method not allowed: ${paymentType}`,
+      });
+    }
   });
 
   it("holds card-funded INJ until the window ends, then releases it", () => {

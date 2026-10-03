@@ -55,7 +55,7 @@ export const SUPPORT_HANDLE = "t.me/tebasv2";
 
 export type CardGuardAction =
   | { action: "fulfill" }
-  | { action: "hold"; reason: "card payment on non-card order" | "payment_type missing" };
+  | { action: "hold"; reason: string };
 
 export type ChargebackAdvance = "apply" | "reopen" | "ignore";
 
@@ -145,9 +145,19 @@ export function readPaymentType(...sources: unknown[]): string | null {
 }
 
 /**
- * Card checkout is display-only. The money path must still refuse a card
- * charge on an order that was not allowed to take one. A missing
- * `payment_type` fails closed: we keep the NGN and do not send INJ.
+ * Methods a checkout may fulfill without a card unlock.
+ * Flutterwave's charge webhook and verify body use `bank_transfer` and
+ * `ussd` (`payment_options` on the link spells the transfer as
+ * `banktransfer`; normalizePaymentType folds that in). Card is `card`.
+ * Apple Pay and Google Pay come back as `applepay` and `googlepay`.
+ * Mobile money is `mobilemoney`. None of those are bank transfer or USSD.
+ */
+const FULFILL_WITHOUT_CARD = new Set(["bank_transfer", "ussd"]);
+
+/**
+ * Allowlist. Bank transfer and USSD always fulfill. Card fulfills only when
+ * this checkout was allowed to take a card. Anything else — Apple Pay,
+ * Google Pay, mobile money, direct debit, a missing type — is held.
  */
 export function decideCardGuard(args: {
   cardAllowed: boolean;
@@ -156,10 +166,14 @@ export function decideCardGuard(args: {
   if (!args.paymentType) {
     return { action: "hold", reason: "payment_type missing" };
   }
-  if (args.paymentType === "card" && !args.cardAllowed) {
+  if (FULFILL_WITHOUT_CARD.has(args.paymentType)) {
+    return { action: "fulfill" };
+  }
+  if (args.paymentType === "card") {
+    if (args.cardAllowed) return { action: "fulfill" };
     return { action: "hold", reason: "card payment on non-card order" };
   }
-  return { action: "fulfill" };
+  return { action: "hold", reason: `payment method not allowed: ${args.paymentType}` };
 }
 
 export function hasRealEmail(email: string | null | undefined): boolean {

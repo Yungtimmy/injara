@@ -584,11 +584,16 @@ export async function respondToChargeback(
   flwId: string,
   body: { action: "accept" | "decline"; comment: string; prooflink?: string },
 ): Promise<FlwChargeback> {
+  // Accept and decline move money (the accept refunds from the Flutterwave
+  // balance). `proxy: "required"` keeps this PUT on the whitelisted proxy
+  // after FLW_PROXY_SCOPE=transfers, which would otherwise send
+  // /v3/chargebacks direct. See flw-proxy.ts.
   const response = await flwFetch(`${FLW_BASE}/chargebacks/${encodeURIComponent(flwId)}`, {
     method: "PUT",
     headers: headers(),
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(20_000),
+    proxy: "required",
   });
   const text = await response.text();
   let data: { status?: string; message?: string; data?: FlwChargeback };
