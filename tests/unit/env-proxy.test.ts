@@ -25,11 +25,44 @@ describe("proxy env validation", () => {
     expect(resolveFlutterwaveProxyUrl(fallback)).toBe(fallback.FIXIE_URL);
   });
 
-  it("leaves both unset when they are absent", () => {
+  it("leaves both unset when they are absent and defaults the scope to transfers", () => {
     const env = loadEnv(base);
     expect(env.FLW_PROXY_URL).toBeUndefined();
     expect(env.FIXIE_URL).toBeUndefined();
     expect(resolveFlutterwaveProxyUrl(env)).toBeUndefined();
+    expect(env.FLW_PROXY_SCOPE).toBe("transfers");
+    expect(env.FLW_NGN_BALANCE_SYNC_SEC).toBe(1800);
+    expect(env.CHARGE_VERIFY_FIRST_SEC).toBe(120);
+    expect(env.CHARGE_VERIFY_INTERVAL_SEC).toBe(600);
+  });
+
+  it("accepts proxy scope and poll intervals, and treats blanks as the defaults", () => {
+    const all = loadEnv({
+      ...base,
+      FLW_PROXY_SCOPE: " ALL ",
+      FLW_NGN_BALANCE_SYNC_SEC: "0",
+      CHARGE_VERIFY_FIRST_SEC: "30",
+      CHARGE_VERIFY_INTERVAL_SEC: "0",
+    });
+    expect(all.FLW_PROXY_SCOPE).toBe("all");
+    expect(all.FLW_NGN_BALANCE_SYNC_SEC).toBe(0);
+    expect(all.CHARGE_VERIFY_FIRST_SEC).toBe(30);
+    expect(all.CHARGE_VERIFY_INTERVAL_SEC).toBe(0);
+
+    const blank = loadEnv({
+      ...base,
+      FLW_PROXY_SCOPE: "   ",
+      FLW_NGN_BALANCE_SYNC_SEC: " ",
+      CHARGE_VERIFY_INTERVAL_SEC: "",
+    });
+    expect(blank.FLW_PROXY_SCOPE).toBe("transfers");
+    expect(blank.FLW_NGN_BALANCE_SYNC_SEC).toBe(1800);
+    expect(blank.CHARGE_VERIFY_INTERVAL_SEC).toBe(600);
+  });
+
+  it("rejects an unknown proxy scope and a non-integer interval", () => {
+    expect(() => loadEnv({ ...base, FLW_PROXY_SCOPE: "balances" })).toThrow(/Invalid environment|invalid/i);
+    expect(() => loadEnv({ ...base, FLW_NGN_BALANCE_SYNC_SEC: "30m" })).toThrow();
   });
 
   it("rejects a non-http proxy URL without echoing the password", () => {

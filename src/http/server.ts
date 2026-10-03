@@ -39,6 +39,7 @@ export async function buildServer() {
       flutterwaveProxy: {
         enabled: proxy.enabled,
         host: proxy.host,
+        scope: proxy.scope,
         egressIp: flwProxyEgressIp,
       },
     };

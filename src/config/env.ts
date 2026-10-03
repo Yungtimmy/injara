@@ -32,6 +32,15 @@ function optionalProxyUrl(name: string) {
   );
 }
 
+/** Blank is the default. A present value must be an integer (0 is kept). */
+function intEnv(defaultValue: number) {
+  return z.preprocess((value) => {
+    if (value === undefined || value === null) return defaultValue;
+    const raw = String(value).trim();
+    return raw === "" ? defaultValue : raw;
+  }, z.coerce.number().int());
+}
+
 const envSchema = z.object({
   PROCESS_ROLE: z.enum(["app", "worker"]).default("app"),
   WORKER_SEND_ENABLED: z.string().default("false").transform((v) => v === "true"),
@@ -59,11 +68,20 @@ const envSchema = z.object({
   FLW_SECRET_KEY: z.string().default(""),
   FLW_SECRET_HASH: z.string().default(""),
   FLW_ENV: z.enum(["sandbox", "live"]).default("sandbox"),
-  // Optional HTTP proxy for Flutterwave API calls only. Blank is unset.
+  // Optional HTTP proxy for Flutterwave calls that need the IP allow-list.
   // FLW_PROXY_URL wins over FIXIE_URL (Fixie's default variable name).
   // Format: http://user:pass@host:port
   FLW_PROXY_URL: optionalProxyUrl("FLW_PROXY_URL"),
   FIXIE_URL: optionalProxyUrl("FIXIE_URL"),
+  // transfers (default): proxy payouts/transfers, refunds, and the other
+  // balance-debiting products Flutterwave documents (bills, virtual cards, BVN).
+  // Balance reads, charge verification, and payment links go direct.
+  // all: send every Flutterwave call through the proxy.
+  FLW_PROXY_SCOPE: z.preprocess((value) => {
+    if (value === undefined || value === null) return "transfers";
+    const raw = String(value).trim().toLowerCase();
+    return raw === "" ? "transfers" : raw;
+  }, z.enum(["transfers", "all"])),
 
   COINGECKO_API_KEY: z.string().default(""),
   COINGECKO_BASE_URL: z
@@ -107,6 +125,15 @@ const envSchema = z.object({
       if (s === "" || !/^\d+$/.test(s)) return undefined;
       return s;
     }, z.coerce.number().int().optional()),
+  // Background NGN balance poll, in seconds. Blank uses 1800 (30 min).
+  // 0 disables the timer. A payout still refreshes once, just before it sends.
+  FLW_NGN_BALANCE_SYNC_SEC: intEnv(1800),
+  // Unpaid-buy safety net. Webhooks confirm charges; this poll only covers
+  // orders still awaiting payment. First check after FIRST seconds, then
+  // every INTERVAL seconds, stopping when the payment window ends.
+  // INTERVAL 0 disables the poll. The expiry sweeper still verifies once.
+  CHARGE_VERIFY_FIRST_SEC: intEnv(120),
+  CHARGE_VERIFY_INTERVAL_SEC: intEnv(600),
 
   // Alert (Telegram admin) when the sellable NGN pool (FLW balance minus
   // reservations) drops below this many kobo. SELL payouts drain the pool;

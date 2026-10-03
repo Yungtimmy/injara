@@ -36,7 +36,7 @@ describe("GET /ops/egress-ip", () => {
   });
 
   it("reports the direct IP and the Flutterwave proxy IP separately", async () => {
-    describeProxy.mockReturnValue({ enabled: true, host: "primary.example" });
+    describeProxy.mockReturnValue({ enabled: true, host: "primary.example", scope: "transfers" });
     probe.mockResolvedValue("54.195.3.54");
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ ip: "203.0.113.8" }), { status: 200 }),
@@ -56,6 +56,7 @@ describe("GET /ops/egress-ip", () => {
       flutterwaveProxy: {
         enabled: true,
         host: "primary.example",
+        scope: "transfers",
         egressIp: "54.195.3.54",
       },
     });
@@ -68,7 +69,7 @@ describe("GET /ops/egress-ip", () => {
   });
 
   it("does not probe the proxy when it is disabled", async () => {
-    describeProxy.mockReturnValue({ enabled: false, host: null });
+    describeProxy.mockReturnValue({ enabled: false, host: null, scope: "transfers" });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ ip: "203.0.113.8" }), { status: 200 }),
     );
@@ -84,6 +85,7 @@ describe("GET /ops/egress-ip", () => {
     expect(res.json().flutterwaveProxy).toEqual({
       enabled: false,
       host: null,
+      scope: "transfers",
       egressIp: null,
     });
     expect(probe).not.toHaveBeenCalled();

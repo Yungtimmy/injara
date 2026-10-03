@@ -1,5 +1,6 @@
 import { prisma } from "../../db/prisma.js";
 import { initiateTransfer, getTransferByReference } from "../../services/flutterwave.js";
+import { refreshTreasuryNgnBestEffort } from "../../services/treasury.js";
 import { decryptAccountNumber } from "../../services/banking.js";
 import { koboToNgnString, sellPayoutFromOrder } from "../../domain/money.js";
 import { FLW_PAYOUT_FEE_KOBO } from "../../config/constants.js";
@@ -101,6 +102,10 @@ export async function processPayoutNgn(job: any): Promise<void> {
 
   const accountNumber = await decryptAccountNumber(order.bankAccountId!);
   const amountStr = koboToNgnString(payout.amountKobo);
+
+  // The background balance poll is infrequent. Refresh once here so the
+  // cached pool matches the wallet we are about to debit. Never throws.
+  await refreshTreasuryNgnBestEffort();
 
   const transfer = await initiateTransfer({
     bankCode: payout.accountBank,

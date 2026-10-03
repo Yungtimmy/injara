@@ -2,8 +2,12 @@ import { prisma } from "../db/prisma.js";
 import type { InjBase, NgnKobo } from "../domain/money.js";
 import { availableInjBase, cmpBase } from "../domain/money.js";
 import { getEnv } from "../config/env.js";
+import { childLogger } from "../utils/logger.js";
 import { getBankBalance } from "./injective.js";
 import { getNgnBalanceKobo } from "./flutterwave.js";
+import { ngnBalanceApiEnabled } from "./flw-poll.js";
+
+const log = childLogger({ service: "treasury" });
 
 export async function getTreasury() {
   let treasury = await prisma.treasuryState.findUnique({ where: { id: 1 } });
@@ -66,6 +70,20 @@ export async function syncTreasuryNgn(): Promise<void> {
     },
     update: { flwAvailableNgnKobo: balanceKobo, lastSyncedAt: new Date() },
   });
+}
+
+/**
+ * One live balance read immediately before a payout. The background poll is
+ * slow on purpose. A failed read must not block the transfer — Flutterwave
+ * still enforces the real balance, and the cached figure stays as it was.
+ */
+export async function refreshTreasuryNgnBestEffort(): Promise<void> {
+  if (!ngnBalanceApiEnabled(getEnv())) return;
+  try {
+    await syncTreasuryNgn();
+  } catch (err) {
+    log.warn({ err }, "Pre-payout NGN balance refresh failed; continuing");
+  }
 }
 
 export function availableInj(treasury: {
