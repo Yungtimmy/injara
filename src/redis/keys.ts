@@ -4,6 +4,12 @@ export const RedisKeys = {
   orderLock: (id: string) => `lock:order:${id}`,
   treasurySend: () => "lock:treasury:send",
   payoutLock: (id: string) => `lock:payout:${id}`,
+  payoutStatusSweep: () => "lock:payout-status-sweep",
+  payoutSweepHour: (stamp: string) => `fixie:payout-sweep:h:${stamp}`,
+  payoutSweepDay: (stamp: string) => `fixie:payout-sweep:d:${stamp}`,
+  payoutSweepMonth: (stamp: string) => `fixie:payout-sweep:m:${stamp}`,
+  payoutSweepAlertDay: (stamp: string) => `fixie:payout-sweep:alert:d:${stamp}`,
+  payoutSweepAlertMonth: (stamp: string) => `fixie:payout-sweep:alert:m:${stamp}`,
   haltTrading: () => "halt:trading",
   priceAge: (asset: string) => `price:age:${asset}`,
 } as const;

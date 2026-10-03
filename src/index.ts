@@ -19,6 +19,7 @@ import { runDepositWindowSweeper } from "./workers/deposit-window-sweeper.js";
 import { runDepositWatcher } from "./workers/deposit-watcher.js";
 import { runTreasurySyncer } from "./workers/treasury-syncer.js";
 import { runChargeVerifySweeper } from "./workers/charge-verify-sweeper.js";
+import { runPayoutStatusSweeper } from "./workers/payout-status-sweeper.js";
 
 const log = logger;
 
@@ -137,6 +138,7 @@ async function startWorker(env: ReturnType<typeof getEnv>) {
     ["deposit-window-sweeper", runDepositWindowSweeper],
     ["treasury-syncer", runTreasurySyncer],
     ["charge-verify-sweeper", runChargeVerifySweeper],
+    ["payout-status-sweeper", runPayoutStatusSweeper],
   ];
 
   if (env.DEPOSIT_MODE === "memo") {

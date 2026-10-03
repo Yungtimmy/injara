@@ -34,6 +34,9 @@ describe("proxy env validation", () => {
     expect(env.FLW_NGN_BALANCE_SYNC_SEC).toBe(1800);
     expect(env.CHARGE_VERIFY_FIRST_SEC).toBe(120);
     expect(env.CHARGE_VERIFY_INTERVAL_SEC).toBe(600);
+    expect(env.PAYOUT_SWEEP_HOURLY_LIMIT).toBe(6);
+    expect(env.PAYOUT_SWEEP_DAILY_LIMIT).toBe(24);
+    expect(env.PAYOUT_SWEEP_MONTHLY_LIMIT).toBe(50);
   });
 
   it("accepts proxy scope and poll intervals, and treats blanks as the defaults", () => {
@@ -58,6 +61,40 @@ describe("proxy env validation", () => {
     expect(blank.FLW_PROXY_SCOPE).toBe("transfers");
     expect(blank.FLW_NGN_BALANCE_SYNC_SEC).toBe(1800);
     expect(blank.CHARGE_VERIFY_INTERVAL_SEC).toBe(600);
+  });
+
+  it("keeps a valid sweep limit and falls back when the value cannot be a cap", () => {
+    const valid = loadEnv({
+      ...base,
+      PAYOUT_SWEEP_HOURLY_LIMIT: "12",
+      PAYOUT_SWEEP_DAILY_LIMIT: "30",
+      PAYOUT_SWEEP_MONTHLY_LIMIT: "500",
+    });
+    expect(valid.PAYOUT_SWEEP_HOURLY_LIMIT).toBe(12);
+    expect(valid.PAYOUT_SWEEP_DAILY_LIMIT).toBe(30);
+    expect(valid.PAYOUT_SWEEP_MONTHLY_LIMIT).toBe(500);
+
+    const blanks = loadEnv({
+      ...base,
+      PAYOUT_SWEEP_HOURLY_LIMIT: "   ",
+      PAYOUT_SWEEP_DAILY_LIMIT: "",
+      PAYOUT_SWEEP_MONTHLY_LIMIT: " ",
+    });
+    expect(blanks.PAYOUT_SWEEP_HOURLY_LIMIT).toBe(6);
+    expect(blanks.PAYOUT_SWEEP_DAILY_LIMIT).toBe(24);
+    expect(blanks.PAYOUT_SWEEP_MONTHLY_LIMIT).toBe(50);
+
+    for (const bad of ["nope", "0", "00", "-3", "6.5", "1e3", "+6", "501", "999999", "100000000000000000000"]) {
+      const env = loadEnv({
+        ...base,
+        PAYOUT_SWEEP_HOURLY_LIMIT: bad,
+        PAYOUT_SWEEP_DAILY_LIMIT: bad,
+        PAYOUT_SWEEP_MONTHLY_LIMIT: bad,
+      });
+      expect(env.PAYOUT_SWEEP_HOURLY_LIMIT, bad).toBe(6);
+      expect(env.PAYOUT_SWEEP_DAILY_LIMIT, bad).toBe(24);
+      expect(env.PAYOUT_SWEEP_MONTHLY_LIMIT, bad).toBe(50);
+    }
   });
 
   it("rejects an unknown proxy scope and a non-integer interval", () => {
