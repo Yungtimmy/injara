@@ -71,6 +71,26 @@ describe("classifyPayoutLastError", () => {
     expect(classifyPayoutLastError("HTTP 503")).toBe("ambiguous");
     expect(classifyPayoutLastError(null)).toBe("ambiguous");
   });
+
+  it("treats 5xx and network failures as ambiguous even when wrapped as a transfer error", () => {
+    const body = 'FLW transfer failed: {"status":"error","message":"Internal server error"}';
+    expect(classifyPayoutLastError(body)).toBe("ambiguous");
+    expect(classifyPayoutLastError(`DEAD LETTER after 5 attempts: ${body}`)).toBe("ambiguous");
+    expect(classifyPayoutLastError("socket hang up")).toBe("ambiguous");
+    expect(classifyPayoutLastError("HTTP 500")).toBe("ambiguous");
+    expect(
+      classifyPayoutLastError(
+        "Couldn't confirm with Flutterwave whether ref was already sent (HTTP 403). Not sending.",
+      ),
+    ).toBe("ambiguous");
+  });
+
+  it("treats known Flutterwave refusals and client errors as definitive", () => {
+    expect(classifyPayoutLastError("insufficient balance")).toBe("definitive");
+    expect(classifyPayoutLastError("insufficient funds")).toBe("definitive");
+    expect(classifyPayoutLastError("account number is invalid")).toBe("definitive");
+    expect(classifyPayoutLastError("FLW transfer failed: HTTP 400")).toBe("definitive");
+  });
 });
 
 describe("localRetryEligibility", () => {
@@ -158,6 +178,34 @@ describe("localRetryEligibility", () => {
         orderStatus: "PAYOUT_PROCESSING",
         payout,
         job: ready,
+        now: NOW,
+      }).ok,
+    ).toBe(true);
+  });
+
+  it("does not skip the 30-minute wait for a Flutterwave 500", () => {
+    const serverError = {
+      ...deadJob,
+      lastError:
+        'DEAD LETTER after 5 attempts: FLW transfer failed: {"status":"error","message":"Internal server error"}',
+      deadLetteredAt: new Date(NOW.getTime() - 10 * 60_000),
+    };
+    expect(
+      localRetryEligibility({
+        orderType: "SELL",
+        orderStatus: "PAYOUT_PROCESSING",
+        payout,
+        job: serverError,
+        now: NOW,
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      localRetryEligibility({
+        orderType: "SELL",
+        orderStatus: "PAYOUT_PROCESSING",
+        payout,
+        job: { ...serverError, deadLetteredAt: new Date(NOW.getTime() - 31 * 60_000) },
         now: NOW,
       }).ok,
     ).toBe(true);

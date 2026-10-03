@@ -11,14 +11,25 @@ export type LookupDecision =
   | { action: "existing"; found: FoundTransfer }
   | { action: "send" };
 
+/** True only when Flutterwave's row names this exact reference. */
+export function transferMatchesReference(
+  transfer: { reference?: string | null },
+  reference: string,
+): boolean {
+  return typeof transfer.reference === "string" && transfer.reference.length > 0 && transfer.reference === reference;
+}
+
 /**
  * Turn strict lookups of every reference this payout has ever used into a
  * send / stop decision. A failed lookup is unknown, never "nothing found".
- * More than one transfer means stop: the customer may already have been paid twice.
+ * A returned transfer counts only when its own reference is one we asked
+ * about for this payout. More than one such transfer means stop.
  */
 export function interpretTransferLookups(
   lookups: Array<{ reference: string; lookup: TransferLookup }>,
+  ownedReferences?: readonly string[],
 ): LookupDecision {
+  const owned = new Set(ownedReferences ?? lookups.map((item) => item.reference));
   const found: FoundTransfer[] = [];
   for (const item of lookups) {
     if (item.lookup.result === "error") {
@@ -26,7 +37,9 @@ export function interpretTransferLookups(
     }
     if (item.lookup.result === "found") {
       for (const transfer of item.lookup.transfers) {
-        found.push({ reference: item.reference, transfer });
+        if (!transferMatchesReference(transfer, item.reference)) continue;
+        if (!owned.has(transfer.reference)) continue;
+        found.push({ reference: transfer.reference, transfer });
       }
     }
   }

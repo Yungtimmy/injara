@@ -86,16 +86,11 @@ export function nextPayoutReference(
   return `${base}_r${n}`;
 }
 
-/**
- * Definitive: Flutterwave answered with an application error, so no transfer
- * was created (today's "contact your account administrator").
- * Ambiguous: timeout, network, 5xx, non-JSON — a transfer might exist.
- * Anything we don't recognise is ambiguous, which is the safe side.
- */
-export function classifyPayoutLastError(lastError: string | null | undefined): PayoutErrorClass {
-  const msg = (lastError ?? "").toLowerCase();
-  if (!msg) return "ambiguous";
-  if (
+function isTransientPayoutError(msg: string): boolean {
+  if (msg.includes("couldn't confirm") || msg.includes("could not confirm") || msg.includes("not sending")) {
+    return true;
+  }
+  return (
     msg.includes("timeout") ||
     msg.includes("aborted") ||
     msg.includes("abort") ||
@@ -107,19 +102,43 @@ export function classifyPayoutLastError(lastError: string | null | undefined): P
     msg.includes("network") ||
     msg.includes("non-json") ||
     msg.includes("unexpected token") ||
-    /\b5\d\d\b/.test(msg)
-  ) {
-    return "ambiguous";
-  }
+    msg.includes("internal server error") ||
+    msg.includes("bad gateway") ||
+    msg.includes("service unavailable") ||
+    msg.includes("gateway timeout") ||
+    /\b5\d\d\b/.test(msg) ||
+    /\b408\b/.test(msg) ||
+    /\b429\b/.test(msg)
+  );
+}
+
+/** Application refusals where Flutterwave answered and did not create a transfer. */
+function isDefinitivePayoutRefusal(msg: string): boolean {
   if (
-    msg.includes("flw transfer failed") ||
     msg.includes("contact your account administrator") ||
-    msg.includes('"status":"error"') ||
-    msg.includes("status: error") ||
-    (msg.includes("status") && msg.includes("error"))
+    msg.includes("insufficient balance") ||
+    msg.includes("insufficient funds") ||
+    msg.includes("invalid account") ||
+    msg.includes("account number is invalid")
   ) {
-    return "definitive";
+    return true;
   }
+  // A transfer request rejected with a client status. 408/429 are transient
+  // and already handled above. A lookup we could not finish is also above.
+  return /\bhttp\s+4\d\d\b/.test(msg);
+}
+
+/**
+ * Definitive: a known Flutterwave refusal, so no transfer was created
+ * (today's "contact your account administrator", insufficient balance, invalid account).
+ * Ambiguous: timeout, network, 5xx, non-JSON, or anything else we don't recognise.
+ * A bare `status: error` or `FLW transfer failed` is not enough — a 500 uses those too.
+ */
+export function classifyPayoutLastError(lastError: string | null | undefined): PayoutErrorClass {
+  const msg = (lastError ?? "").toLowerCase();
+  if (!msg) return "ambiguous";
+  if (isTransientPayoutError(msg)) return "ambiguous";
+  if (isDefinitivePayoutRefusal(msg)) return "definitive";
   return "ambiguous";
 }
 

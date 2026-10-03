@@ -38,11 +38,13 @@ vi.mock("../../src/workers/processors/payout-ngn.js", () => ({
   completePayoutFromWebhook: vi.fn(),
 }));
 
+import { completePayoutFromWebhook } from "../../src/workers/processors/payout-ngn.js";
 import {
   clearPendingRetryPlans,
   executePayoutRetry,
   planPayoutRetry,
   stageRetryPlan,
+  syncPayoutStatus,
 } from "../../src/services/payout-retry.js";
 
 const NOW = new Date("2026-10-03T14:00:00Z");
@@ -183,6 +185,56 @@ describe("executePayoutRetry", () => {
     ).rejects.toThrow(/At Flutterwave/);
     expect(m.lookupTransfersStrict).not.toHaveBeenCalled();
     expect(m.prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("does not record an old-reference failure as the current attempt", async () => {
+    m.prisma.payout.findUnique.mockResolvedValue({
+      ...payout,
+      flutterwaveReference: "injara_po_sell_20261003_65b1_r2",
+      previousReferences: ["injara_po_sell_20261003_65b1"],
+    });
+    m.lookupTransfersStrict.mockImplementation(async (reference: string) => {
+      if (reference.endsWith("_r2")) return { result: "none" };
+      return {
+        result: "found",
+        transfers: [{ id: 42, reference, status: "FAILED" }],
+      };
+    });
+
+    const text = await syncPayoutStatus(order.publicId);
+
+    expect(text).toContain("left unchanged");
+    expect(text).not.toContain("rejected the transfer");
+    expect(completePayoutFromWebhook).toHaveBeenCalledWith(
+      "injara_po_sell_20261003_65b1",
+      "failed",
+      "42",
+    );
+    expect(m.prisma.payout.update).not.toHaveBeenCalled();
+  });
+
+  it("still honours a success on an earlier reference", async () => {
+    m.prisma.payout.findUnique.mockResolvedValue({
+      ...payout,
+      flutterwaveReference: "injara_po_sell_20261003_65b1_r2",
+      previousReferences: ["injara_po_sell_20261003_65b1"],
+    });
+    m.lookupTransfersStrict.mockImplementation(async (reference: string) => {
+      if (reference.endsWith("_r2")) return { result: "none" };
+      return {
+        result: "found",
+        transfers: [{ id: 42, reference, status: "successful" }],
+      };
+    });
+
+    const text = await syncPayoutStatus(order.publicId);
+
+    expect(text).toContain("paid");
+    expect(completePayoutFromWebhook).toHaveBeenCalledWith(
+      "injara_po_sell_20261003_65b1",
+      "successful",
+      "42",
+    );
   });
 
   it("aborts when the compare-and-swap loses the race", async () => {

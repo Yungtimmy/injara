@@ -62,6 +62,32 @@ describe("lookupTransfersStrict", () => {
       reason: expect.stringContaining("timeout"),
     });
   });
+
+  it("keeps only transfers whose reference matches the one we asked about", async () => {
+    const base = "injara_po_sell_20261003_65b1";
+    flwFetch.mockResolvedValueOnce(
+      httpResponse(200, JSON.stringify({
+        status: "success",
+        data: [
+          { id: 1, reference: base, status: "failed" },
+          { id: 2, reference: `${base}_r2`, status: "successful" },
+          { id: 3, reference: "someone_else", status: "successful" },
+        ],
+      })),
+    );
+    await expect(lookupTransfersStrict(base)).resolves.toEqual({
+      result: "found",
+      transfers: [{ id: 1, reference: base, status: "failed" }],
+    });
+
+    flwFetch.mockResolvedValueOnce(
+      httpResponse(200, JSON.stringify({
+        status: "success",
+        data: [{ id: 2, reference: `${base}_r2`, status: "successful" }],
+      })),
+    );
+    await expect(lookupTransfersStrict(base)).resolves.toEqual({ result: "none" });
+  });
 });
 
 describe("interpretTransferLookups", () => {
@@ -105,5 +131,26 @@ describe("interpretTransferLookups", () => {
         { reference: "current", lookup: { result: "none" } },
       ]).action,
     ).toBe("send");
+  });
+
+  it("ignores a transfer whose own reference is not one this payout owns", () => {
+    const base = "injara_po_sell_20261003_65b1";
+    const decision = interpretTransferLookups(
+      [
+        {
+          reference: base,
+          lookup: {
+            result: "found",
+            transfers: [
+              { id: 2, reference: `${base}_r2`, status: "successful" },
+              { id: 3, reference: "someone_else", status: "successful" },
+            ],
+          },
+        },
+        { reference: `${base}_r2`, lookup: { result: "none" } },
+      ],
+      [base, `${base}_r2`],
+    );
+    expect(decision.action).toBe("send");
   });
 });

@@ -119,6 +119,38 @@ describe("processPayoutNgn lookup guard", () => {
       expect.objectContaining({ reference: "injara_po_sell_20261003_65b1_r2" }),
     );
   });
+
+  it("does not treat another reference's transfer as this payout's", async () => {
+    m.lookupTransfersStrict.mockResolvedValue({
+      result: "found",
+      transfers: [{ id: 7, reference: "someone_else", status: "successful" }],
+    });
+    m.initiateTransfer.mockResolvedValue({ id: 99, reference: payout.flutterwaveReference, status: "NEW" });
+
+    await processPayoutNgn({ payload: { orderId: "ord1" } });
+
+    expect(m.initiateTransfer).toHaveBeenCalled();
+    expect(m.prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("does not fail the current attempt when an earlier reference failed", async () => {
+    m.lookupTransfersStrict.mockImplementation(async (reference: string) => {
+      if (reference.endsWith("_r2")) return { result: "none" };
+      return {
+        result: "found",
+        transfers: [{ id: 42, reference, status: "failed", complete_message: "old attempt" }],
+      };
+    });
+
+    await processPayoutNgn({ payload: { orderId: "ord1" } });
+
+    expect(m.initiateTransfer).not.toHaveBeenCalled();
+    expect(m.payoutUpdate).not.toHaveBeenCalled();
+    expect(m.orderUpdate).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "PAYOUT_FAILED" }) }),
+    );
+    expect(m.notifyAdmin).toHaveBeenCalledWith(expect.stringContaining("left unchanged"));
+  });
 });
 
 describe("completePayoutFromWebhook earlier references", () => {
@@ -171,5 +203,39 @@ describe("completePayoutFromWebhook earlier references", () => {
 
     expect(m.notifyAdmin).toHaveBeenCalledWith(expect.stringContaining("POSSIBLE DOUBLE PAYOUT"));
     expect(m.prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("does not fail the current attempt when an earlier reference is reported failed", async () => {
+    m.prisma.payout.findMany.mockResolvedValue([
+      { ...payout, status: "PENDING", flutterwaveId: null },
+    ]);
+
+    await completePayoutFromWebhook("injara_po_sell_20261003_65b1", "FAILED", "42");
+
+    expect(m.payoutUpdate).not.toHaveBeenCalled();
+    expect(m.orderUpdate).not.toHaveBeenCalled();
+    expect(m.prisma.$transaction).not.toHaveBeenCalled();
+    expect(m.notifyAdmin).toHaveBeenCalledWith(expect.stringContaining("left unchanged"));
+  });
+
+  it("still fails the payout when the current reference is rejected", async () => {
+    m.prisma.payout.findMany.mockResolvedValue([
+      { ...payout, status: "PENDING", flutterwaveId: null },
+    ]);
+    m.prisma.order.findUniqueOrThrow.mockResolvedValue(order);
+    const tx = {
+      payout: { update: vi.fn().mockResolvedValue({}) },
+      order: { update: vi.fn().mockResolvedValue(order) },
+    };
+    m.prisma.$transaction.mockImplementation(async (fn: (client: typeof tx) => Promise<void>) => fn(tx));
+
+    await completePayoutFromWebhook(payout.flutterwaveReference, "failed", "42");
+
+    expect(tx.payout.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "FAILED" }) }),
+    );
+    expect(tx.order.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "PAYOUT_FAILED" }) }),
+    );
   });
 });

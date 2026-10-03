@@ -80,7 +80,7 @@ export async function processPayoutNgn(job: any): Promise<void> {
   for (const reference of refs) {
     lookups.push({ reference, lookup: await lookupTransfersStrict(reference) });
   }
-  const decision = interpretTransferLookups(lookups);
+  const decision = interpretTransferLookups(lookups, refs);
 
   if (decision.action === "unknown") {
     // A failed lookup is not "nothing found". Sending now could pay twice
@@ -109,6 +109,27 @@ export async function processPayoutNgn(job: any): Promise<void> {
     const terminal = transferTerminalStatus(transfer.status);
     const onCurrentReference = reference === payout.flutterwaveReference;
 
+    // An older reference that already paid is this payout. Record that
+    // transfer and close the books. A failure or a still-pending transfer
+    // on an older reference must not touch the current attempt.
+    if (terminal === "successful") {
+      if (transfer.id != null && !payout.flutterwaveId) {
+        await prisma.payout.update({
+          where: { id: payout.id },
+          data: { flutterwaveId: String(transfer.id) },
+        });
+      }
+      await completePayout(order, payout.id);
+      return;
+    }
+
+    if (!onCurrentReference) {
+      await notifyAdmin(
+        `⚠️ Transfer already exists under earlier reference ${reference} (${transfer.status}) for ${order.publicId}. Current attempt ${payout.flutterwaveReference} was left unchanged. Not sending a new payout.`,
+      );
+      return;
+    }
+
     if (transfer.id != null && !payout.flutterwaveId) {
       await prisma.payout.update({
         where: { id: payout.id },
@@ -116,12 +137,7 @@ export async function processPayoutNgn(job: any): Promise<void> {
       });
     }
 
-    if (terminal === "successful") {
-      await completePayout(order, payout.id);
-      return;
-    }
-
-    if (terminal === "failed" && onCurrentReference) {
+    if (terminal === "failed") {
       await prisma.payout.update({
         where: { id: payout.id },
         data: { status: "FAILED", completeMessage: transfer.complete_message ?? `FLW ${transfer.status}` },
@@ -133,12 +149,7 @@ export async function processPayoutNgn(job: any): Promise<void> {
       return;
     }
 
-    if (!onCurrentReference || terminal === "failed") {
-      await notifyAdmin(
-        `⚠️ Transfer already exists under ${reference} (${transfer.status}) for ${order.publicId}. Not sending a new payout.`,
-      );
-    }
-    // Pending (or a late transfer on an older reference): do not initiate another.
+    // Pending on the current reference: the id is recorded above. Do not send again.
     return;
   }
 
@@ -223,6 +234,24 @@ export async function completePayoutFromWebhook(
     return;
   }
 
+  const onCurrentReference = transferReference === payout.flutterwaveReference;
+  // Webhooks send "SUCCESSFUL"; the REST lookup sends "successful".
+  const normalized = status.toLowerCase();
+
+  // A late failure of a reference we already rotated off must not fail the
+  // attempt that replaced it, and must not stamp that attempt's transfer id.
+  // A success on that older reference is still this payout being paid.
+  if (normalized !== "successful" && !onCurrentReference) {
+    await notifyAdmin(
+      `⚠️ Late ${status} for earlier reference ${transferReference} on order ${payout.orderId}. Current attempt ${payout.flutterwaveReference} was left unchanged.`,
+    );
+    log.warn(
+      { payoutId: payout.id, transferReference, current: payout.flutterwaveReference, status },
+      "Ignoring non-success for an earlier payout reference",
+    );
+    return;
+  }
+
   if (flwTransferId && payout.flutterwaveId && payout.flutterwaveId !== flwTransferId) {
     await notifyAdmin(
       `⚠️ POSSIBLE DOUBLE PAYOUT ${payout.orderId}: payout already has FLW ${payout.flutterwaveId}, webhook brought ${flwTransferId} for ${transferReference}. Automation stopped.`,
@@ -241,15 +270,12 @@ export async function completePayoutFromWebhook(
     where: { id: payout.orderId },
   });
 
-  // Webhooks send "SUCCESSFUL"; the REST lookup sends "successful".
-  // Anything else that reached this function is a terminal failure.
-  const normalized = status.toLowerCase();
   if (normalized === "successful") {
     await completePayout(order, payout.id);
     return;
   }
 
-  // failed / reversed
+  // failed / reversed, and only for the reference this attempt is using.
   await prisma.$transaction(async (tx) => {
     await tx.payout.update({
       where: { id: payout.id },

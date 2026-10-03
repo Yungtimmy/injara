@@ -266,7 +266,7 @@ export async function planPayoutRetry(
     });
     raw.push({ reference: ref, lookup });
   }
-  const decision = interpretTransferLookups(raw);
+  const decision = interpretTransferLookups(raw, refs);
 
   if (decision.action === "unknown") {
     return emptyPlan(order.publicId, "Couldn't confirm with Flutterwave, try later.", {
@@ -529,7 +529,7 @@ export async function syncPayoutStatus(publicId: string): Promise<string> {
   for (const ref of refs) {
     raw.push({ reference: ref, lookup: await lookupTransfersStrict(ref) });
   }
-  const decision = interpretTransferLookups(raw);
+  const decision = interpretTransferLookups(raw, refs);
   if (decision.action === "unknown") {
     throw new PayoutActionError("Couldn't confirm with Flutterwave, try later.");
   }
@@ -546,18 +546,30 @@ export async function syncPayoutStatus(publicId: string): Promise<string> {
   const { transfer, reference } = decision.found;
   const transferId = transfer.id != null ? String(transfer.id) : null;
   const terminal = (transfer.status ?? "").toLowerCase();
-  if (terminal === "successful" || terminal === "failed" || terminal === "reversed") {
+  const onCurrentReference = reference === payout.flutterwaveReference;
+
+  if (terminal === "successful") {
     await completePayoutFromWebhook(reference, terminal, transferId);
-    return terminal === "successful"
-      ? `Synced: ${order.publicId} paid (FLW ${transferId ?? "unknown"}).`
-      : `Synced: Flutterwave rejected the transfer (${transfer.status}).`;
+    return `Synced: ${order.publicId} paid (FLW ${transferId ?? "unknown"}).`;
   }
 
-  if (transferId && payout.flutterwaveId !== transferId) {
+  if (terminal === "failed" || terminal === "reversed") {
+    await completePayoutFromWebhook(reference, terminal, transferId);
+    if (!onCurrentReference) {
+      return `Earlier reference ${reference} was ${transfer.status}. Current attempt ${payout.flutterwaveReference} was left unchanged.`;
+    }
+    return `Synced: Flutterwave rejected the transfer (${transfer.status}).`;
+  }
+
+  // Only the transfer on the reference this attempt is using may be recorded.
+  if (onCurrentReference && transferId && payout.flutterwaveId !== transferId) {
     await prisma.payout.update({
       where: { id: payout.id },
       data: { flutterwaveId: transferId },
     });
+  }
+  if (!onCurrentReference) {
+    return `Earlier reference ${reference} is ${transfer.status || "pending"}. Current attempt ${payout.flutterwaveReference} was left unchanged.`;
   }
   return `Still processing at Flutterwave${transferId ? ` (transfer ${transferId})` : ""}.`;
 }

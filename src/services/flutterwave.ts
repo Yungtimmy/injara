@@ -293,8 +293,12 @@ export async function lookupTransfersStrict(reference: string): Promise<Transfer
   if (!Array.isArray(data.data)) {
     return { result: "error", reason: "missing data list" };
   }
-  if (data.data.length === 0) return { result: "none" };
-  return { result: "found", transfers: data.data as FlwTransfer[] };
+  // Flutterwave's reference filter is not a guarantee. A prefix or a loose
+  // match can return someone else's transfer, or this payout's other
+  // reference. Only an exact reference is this lookup's transfer.
+  const exact = (data.data as FlwTransfer[]).filter((transfer) => transfer?.reference === reference);
+  if (exact.length === 0) return { result: "none" };
+  return { result: "found", transfers: exact };
 }
 
 export async function initiateTransfer(args: {
