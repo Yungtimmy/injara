@@ -7,14 +7,17 @@ const log = childLogger({ service: "flutterwave-proxy" });
 const FLUTTERWAVE_HOST = "api.flutterwave.com";
 const IP_ECHO_URL = "https://api.ipify.org?format=json";
 
+export type FlutterwaveProxyScope = "transfers" | "all";
+
 export type FlutterwaveProxyEnv = {
   FLW_PROXY_URL?: string | undefined;
   FIXIE_URL?: string | undefined;
+  FLW_PROXY_SCOPE?: string | undefined;
 };
 
 export type FlutterwaveProxyStatus =
-  | { enabled: false; host: null }
-  | { enabled: true; host: string };
+  | { enabled: false; host: null; scope: FlutterwaveProxyScope }
+  | { enabled: true; host: string; scope: FlutterwaveProxyScope };
 
 type FetchInit = {
   method?: string;
@@ -48,10 +51,52 @@ export function resolveFlutterwaveProxyUrl(env: FlutterwaveProxyEnv): string | u
   return nonempty(env.FLW_PROXY_URL) ?? nonempty(env.FIXIE_URL);
 }
 
+/**
+ * `transfers` (default) proxies only calls Flutterwave documents as
+ * IP-allowlisted. `all` proxies every Flutterwave call. Anything else,
+ * including a blank, stays on `transfers` so a bad value cannot put the
+ * balance poll back on the proxy.
+ */
+export function resolveFlutterwaveProxyScope(env: FlutterwaveProxyEnv): FlutterwaveProxyScope {
+  const raw = env.FLW_PROXY_SCOPE?.trim().toLowerCase();
+  if (raw === "all") return "all";
+  return "transfers";
+}
+
+/**
+ * Flutterwave's IP allow-list (Help Center "Are there any security
+ * implications for IP whitelisting?", the whitelist dashboard, and the
+ * v12 security note) covers:
+ * - making transfers (bank, mobile-money, wallet)
+ * - bill payments
+ * - issuing virtual cards
+ * - BVN (named on the dashboard)
+ * - any transaction that impacts the account balance
+ *
+ * Refunds debit the wallet, so they stay on the proxy. GET /transfers is
+ * included because the dashboard applies the list to transfer API requests,
+ * not only the create call.
+ *
+ * Not on that list: balance reads (GET /balances), charge verification
+ * (GET /transactions/.../verify and verify_by_reference), and payment-link
+ * creation (POST /payments). Those go direct unless scope is `all`.
+ */
+export function flutterwavePathNeedsWhitelistedIp(pathname: string): boolean {
+  const path = pathname.toLowerCase();
+  return (
+    path.includes("/transfers") ||
+    path.includes("/refund") ||
+    path.includes("/bills") ||
+    path.includes("/virtual-cards") ||
+    path.includes("/bvn")
+  );
+}
+
 export function describeFlutterwaveProxy(env: FlutterwaveProxyEnv): FlutterwaveProxyStatus {
+  const scope = resolveFlutterwaveProxyScope(env);
   const proxyUrl = resolveFlutterwaveProxyUrl(env);
-  if (!proxyUrl) return { enabled: false, host: null };
-  return { enabled: true, host: new URL(proxyUrl).hostname };
+  if (!proxyUrl) return { enabled: false, host: null, scope };
+  return { enabled: true, host: new URL(proxyUrl).hostname, scope };
 }
 
 export function logFlutterwaveProxy(
@@ -60,7 +105,7 @@ export function logFlutterwaveProxy(
 ): void {
   const status = describeFlutterwaveProxy(env);
   if (status.enabled) {
-    logger.info({ host: status.host }, "Flutterwave proxy enabled");
+    logger.info({ host: status.host, scope: status.scope }, "Flutterwave proxy enabled");
     return;
   }
   logger.info({ host: null }, "Flutterwave proxy disabled");
@@ -162,11 +207,15 @@ async function fetchUsingProxy(
   }
 }
 
-/** Flutterwave API calls only. Direct when no proxy is configured. */
+/** Flutterwave API calls only. Direct when no proxy is configured, or when this path does not need the allow-listed IP. */
 export async function flwFetch(url: string, init?: FetchInit): Promise<FlwHttpResponse> {
   assertFlutterwaveHost(url);
-  const proxyUrl = resolveFlutterwaveProxyUrl(getEnv());
-  return fetchUsingProxy(url, init, proxyUrl);
+  const env = getEnv();
+  const proxyUrl = resolveFlutterwaveProxyUrl(env);
+  const scope = resolveFlutterwaveProxyScope(env);
+  const useProxy =
+    !!proxyUrl && (scope === "all" || flutterwavePathNeedsWhitelistedIp(new URL(url).pathname));
+  return fetchUsingProxy(url, init, useProxy ? proxyUrl : undefined);
 }
 
 /**

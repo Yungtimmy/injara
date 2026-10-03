@@ -15,6 +15,7 @@ const m = vi.hoisted(() => {
   const env = {
     FLW_PROXY_URL: undefined as string | undefined,
     FIXIE_URL: undefined as string | undefined,
+    FLW_PROXY_SCOPE: undefined as string | undefined,
     FLW_SECRET_KEY: "sk_test",
   };
   return { undiciFetch, constructed, ProxyAgent, env };
@@ -32,11 +33,13 @@ vi.mock("../../src/config/env.js", () => ({
 import { createPaymentLink } from "../../src/services/flutterwave.js";
 import {
   describeFlutterwaveProxy,
+  flutterwavePathNeedsWhitelistedIp,
   flwFetch,
   logFlutterwaveProxy,
   probeFlutterwaveProxyEgressIp,
   redactProxyError,
   resetFlutterwaveProxyAgent,
+  resolveFlutterwaveProxyScope,
   resolveFlutterwaveProxyUrl,
 } from "../../src/services/flw-proxy.js";
 
@@ -46,6 +49,7 @@ const FIXIE = "http://fixie-user:fixie-pass@fixie.example:3128";
 beforeEach(() => {
   m.env.FLW_PROXY_URL = undefined;
   m.env.FIXIE_URL = undefined;
+  m.env.FLW_PROXY_SCOPE = undefined;
   m.constructed.length = 0;
   m.undiciFetch.mockReset();
   m.undiciFetch.mockResolvedValue(new Response("{}", { status: 200 }));
@@ -59,6 +63,7 @@ describe("resolveFlutterwaveProxyUrl", () => {
     expect(describeFlutterwaveProxy({ FLW_PROXY_URL: PRIMARY, FIXIE_URL: FIXIE })).toEqual({
       enabled: true,
       host: "primary.example",
+      scope: "transfers",
     });
   });
 
@@ -70,24 +75,84 @@ describe("resolveFlutterwaveProxyUrl", () => {
 
   it("is direct when both are unset", () => {
     expect(resolveFlutterwaveProxyUrl({})).toBeUndefined();
-    expect(describeFlutterwaveProxy({})).toEqual({ enabled: false, host: null });
+    expect(describeFlutterwaveProxy({})).toEqual({ enabled: false, host: null, scope: "transfers" });
+  });
+});
+
+describe("resolveFlutterwaveProxyScope", () => {
+  it("defaults to transfers and accepts all", () => {
+    expect(resolveFlutterwaveProxyScope({})).toBe("transfers");
+    expect(resolveFlutterwaveProxyScope({ FLW_PROXY_SCOPE: "  " })).toBe("transfers");
+    expect(resolveFlutterwaveProxyScope({ FLW_PROXY_SCOPE: "ALL" })).toBe("all");
+    expect(resolveFlutterwaveProxyScope({ FLW_PROXY_SCOPE: "balances" })).toBe("transfers");
+  });
+});
+
+describe("flutterwavePathNeedsWhitelistedIp", () => {
+  it("proxies transfers, refunds, and the other documented balance-debiting products", () => {
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/transfers")).toBe(true);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/transfers/99")).toBe(true);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/transactions/9/refund")).toBe(true);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/bills")).toBe(true);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/virtual-cards")).toBe(true);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/kyc/bvns/123")).toBe(true);
+  });
+
+  it("leaves balances, verification, and charges off the allow-list", () => {
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/balances/NGN")).toBe(false);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/transactions/9/verify")).toBe(false);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/transactions/verify_by_reference")).toBe(false);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/payments")).toBe(false);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/payments/link/disable")).toBe(false);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/accounts/resolve")).toBe(false);
+    expect(flutterwavePathNeedsWhitelistedIp("/v3/banks/NG")).toBe(false);
   });
 });
 
 describe("flwFetch", () => {
-  it("sends Flutterwave requests through FLW_PROXY_URL and not the global fetch", async () => {
+  it("sends transfer requests through FLW_PROXY_URL and not the global fetch", async () => {
     m.env.FLW_PROXY_URL = PRIMARY;
     m.env.FIXIE_URL = FIXIE;
+    const globalFetch = vi.spyOn(globalThis, "fetch");
+
+    await flwFetch("https://api.flutterwave.com/v3/transfers", { method: "POST" });
+
+    expect(globalFetch).not.toHaveBeenCalled();
+    expect(m.undiciFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = m.undiciFetch.mock.calls[0] as [string, { dispatcher: { url: string } }];
+    expect(url).toBe("https://api.flutterwave.com/v3/transfers");
+    expect(init.dispatcher.url).toBe(PRIMARY);
+    expect(m.constructed).toEqual([PRIMARY]);
+  });
+
+  it("calls balances, verification, and charges directly under the default scope", async () => {
+    m.env.FLW_PROXY_URL = PRIMARY;
+    const globalFetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
+
+    await flwFetch("https://api.flutterwave.com/v3/balances/NGN", { method: "GET" });
+    await flwFetch("https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=injara_buy_1");
+    await flwFetch("https://api.flutterwave.com/v3/payments", { method: "POST" });
+
+    expect(m.undiciFetch).not.toHaveBeenCalled();
+    expect(m.constructed).toEqual([]);
+    expect(globalFetch).toHaveBeenCalledTimes(3);
+    for (const call of globalFetch.mock.calls) {
+      const init = call[1] as Record<string, unknown> | undefined;
+      expect(init?.dispatcher).toBeUndefined();
+    }
+  });
+
+  it("sends every Flutterwave call through the proxy when scope is all", async () => {
+    m.env.FLW_PROXY_URL = PRIMARY;
+    m.env.FLW_PROXY_SCOPE = "all";
     const globalFetch = vi.spyOn(globalThis, "fetch");
 
     await flwFetch("https://api.flutterwave.com/v3/balances/NGN", { method: "GET" });
 
     expect(globalFetch).not.toHaveBeenCalled();
-    expect(m.undiciFetch).toHaveBeenCalledTimes(1);
     const [url, init] = m.undiciFetch.mock.calls[0] as [string, { dispatcher: { url: string } }];
     expect(url).toBe("https://api.flutterwave.com/v3/balances/NGN");
     expect(init.dispatcher.url).toBe(PRIMARY);
-    expect(m.constructed).toEqual([PRIMARY]);
   });
 
   it("falls back to FIXIE_URL", async () => {
@@ -145,7 +210,10 @@ describe("startup log", () => {
   it("logs the proxy host and never the URL", () => {
     const info = vi.fn();
     logFlutterwaveProxy({ info }, { FLW_PROXY_URL: PRIMARY });
-    expect(info).toHaveBeenCalledWith({ host: "primary.example" }, "Flutterwave proxy enabled");
+    expect(info).toHaveBeenCalledWith(
+      { host: "primary.example", scope: "transfers" },
+      "Flutterwave proxy enabled",
+    );
     expect(JSON.stringify(info.mock.calls)).not.toContain("primary-pass");
     expect(JSON.stringify(info.mock.calls)).not.toContain("flw-user");
 
@@ -187,8 +255,31 @@ describe("redactProxyError", () => {
 });
 
 describe("Flutterwave call sites", () => {
-  it("routes createPaymentLink through the proxy", async () => {
+  it("sends createPaymentLink direct under the default scope", async () => {
     m.env.FLW_PROXY_URL = PRIMARY;
+    const globalFetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ status: "success", data: { link: "https://pay.example", id: "9" } }), {
+        status: 200,
+      }),
+    );
+
+    await createPaymentLink({
+      txRef: "injara_buy_test",
+      amount: "100.00",
+      redirectUrl: "https://example.test/return",
+      customer: { email: "a@example.test", name: "Ada" },
+      customizations: { title: "Buy", description: "INJ" },
+    });
+
+    expect(m.undiciFetch).not.toHaveBeenCalled();
+    const [url, init] = globalFetch.mock.calls[0] as [string, { headers: Record<string, string> }];
+    expect(url).toBe("https://api.flutterwave.com/v3/payments");
+    expect(init.headers.Authorization).toBe("Bearer sk_test");
+  });
+
+  it("routes createPaymentLink through the proxy when scope is all", async () => {
+    m.env.FLW_PROXY_URL = PRIMARY;
+    m.env.FLW_PROXY_SCOPE = "all";
     m.undiciFetch.mockResolvedValue(
       new Response(JSON.stringify({ status: "success", data: { link: "https://pay.example", id: "9" } }), {
         status: 200,

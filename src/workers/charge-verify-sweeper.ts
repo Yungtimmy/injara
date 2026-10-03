@@ -1,24 +1,36 @@
 import { prisma } from "../db/prisma.js";
 import { childLogger } from "../utils/logger.js";
 import { isSuccessfulBuyCharge } from "../domain/money.js";
+import { chargeVerifyDecision } from "../services/flw-poll.js";
 import { confirmBuyCharge } from "./processors/buy-capture.js";
 
 const log = childLogger({ worker: "charge-verify-sweeper" });
 
 /**
- * Safety net for BUY payments whose charge.completed webhook never arrived
- * (or arrived before the payment link was accepted, when there was no tx_ref
- * to correlate yet). Polls every open AWAITING_PAYMENT order and asks
- * Flutterwave directly: if the charge is successful and exact, run the same
- * idempotent confirmation the webhook processor uses, so the user gets their
- * INJ and the platform fee is booked even without a webhook.
+ * Safety net for BUY payments whose charge.completed webhook never arrived.
+ * The webhook processor (process-flw-charge) is the confirmation path and
+ * already re-verifies with Flutterwave. This loop only asks about an order
+ * that is still AWAITING_PAYMENT, after a short wait, then on a backoff,
+ * and it stops once the payment window has ended. The payment-window
+ * sweeper owns the single verify at expiry.
  *
- * Skipped silently when FLW live keys are absent (sandbox dev).
+ * Skipped silently when FLW live keys are absent (sandbox dev), or when
+ * CHARGE_VERIFY_INTERVAL_SEC is 0.
  */
-export async function runChargeVerifySweeper(): Promise<void> {
-  const POLL_INTERVAL = 60_000;
+const lastCheckedAtMs = new Map<string, number>();
 
-  log.info("Charge verify sweeper started");
+export async function runChargeVerifySweeper(): Promise<void> {
+  // How often we look at the database. Flutterwave is called only for
+  // orders chargeVerifyDecision marks as due.
+  const TICK_MS = 60_000;
+  const envAtStart = (await import("../config/env.js")).getEnv();
+  log.info(
+    {
+      firstAfterSec: envAtStart.CHARGE_VERIFY_FIRST_SEC,
+      intervalSec: envAtStart.CHARGE_VERIFY_INTERVAL_SEC,
+    },
+    "Charge verify sweeper started",
+  );
 
   while (true) {
     try {
@@ -26,17 +38,38 @@ export async function runChargeVerifySweeper(): Promise<void> {
       const env = getEnv();
       const flwConfigured = env.FLW_ENV === "live" && !!env.FLW_SECRET_KEY;
 
-      if (flwConfigured) {
+      if (flwConfigured && env.CHARGE_VERIFY_INTERVAL_SEC > 0) {
         const orders = await prisma.order.findMany({
           where: { orderType: "BUY", status: "AWAITING_PAYMENT" },
           orderBy: { createdAt: "asc" },
           take: 50,
         });
 
+        const nowMs = Date.now();
+        const activeIds = new Set(orders.map((order) => order.id));
+        for (const id of lastCheckedAtMs.keys()) {
+          if (!activeIds.has(id)) lastCheckedAtMs.delete(id);
+        }
+
         const { verifyByReference } = await import("../services/flutterwave.js");
 
         for (const order of orders) {
           if (!order.paymentReference) continue;
+          const awaitingSince = order.awaitingPaymentAt ?? order.createdAt;
+          const decision = chargeVerifyDecision({
+            nowMs,
+            awaitingSinceMs: awaitingSince.getTime(),
+            windowEndsAtMs: order.paymentWindowEndsAt?.getTime() ?? null,
+            lastCheckedAtMs: lastCheckedAtMs.get(order.id) ?? null,
+            firstAfterSec: env.CHARGE_VERIFY_FIRST_SEC,
+            intervalSec: env.CHARGE_VERIFY_INTERVAL_SEC,
+          });
+          if (decision !== "verify") continue;
+
+          // Record the attempt first so a Flutterwave error backs off
+          // instead of retrying on every tick.
+          lastCheckedAtMs.set(order.id, nowMs);
+
           try {
             const verify = await verifyByReference(order.paymentReference);
 
@@ -66,7 +99,7 @@ export async function runChargeVerifySweeper(): Promise<void> {
           } catch (err) {
             log.warn(
               { err, orderId: order.id, publicId: order.publicId },
-              "Charge verify failed for order; will retry next pass",
+              "Charge verify failed for order; will retry after the backoff",
             );
           }
         }
@@ -75,6 +108,6 @@ export async function runChargeVerifySweeper(): Promise<void> {
       log.error({ err }, "Charge verify sweeper error");
     }
 
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL));
+    await new Promise((resolve) => setTimeout(resolve, TICK_MS));
   }
 }

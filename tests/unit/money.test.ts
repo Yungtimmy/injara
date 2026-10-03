@@ -7,6 +7,7 @@ import {
   buyPayableKobo,
   sellPayoutKobo,
   sellPayoutFromOrder,
+  savedNgnBalanceAfterPayout,
   flwAmountToKobo,
   isSuccessfulBuyCharge,
   parseInjBase,
@@ -195,6 +196,20 @@ describe("money", () => {
       const fromQuote = sellPayoutKobo("2", "3000000", 200, 1075n);
       expect(fromOrder).toBe(587_998_925n);
       expect(fromOrder).toBe(fromQuote.payout);
+    });
+  });
+
+  describe("savedNgnBalanceAfterPayout", () => {
+    const fee = 1075n;
+
+    it("subtracts the payout and the transfer fee", () => {
+      expect(savedNgnBalanceAfterPayout(500_000n, 100_000n, fee)).toBe(398_925n);
+    });
+
+    it("clamps at zero when the saved balance is already below the debit", () => {
+      expect(savedNgnBalanceAfterPayout(50_000n, 100_000n, fee)).toBe(0n);
+      expect(savedNgnBalanceAfterPayout(0n, 100_000n, fee)).toBe(0n);
+      expect(savedNgnBalanceAfterPayout(-5n, 100_000n, fee)).toBe(0n);
     });
   });
 });
