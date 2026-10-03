@@ -2,6 +2,12 @@ import { prisma } from "../db/prisma.js";
 import { postTx } from "./ledger.js";
 import { OrderError } from "./orders.js";
 import { injBaseToHuman, koboToNgnString } from "../domain/money.js";
+import { lookupTransfersStrict } from "./flutterwave.js";
+import {
+  referencesEverSent,
+  releaseRequiresForce,
+  sellPayoutReleaseWarning,
+} from "./payout-retry-rules.js";
 import { childLogger } from "../utils/logger.js";
 import type { Order, OrderStatus } from "@prisma/client";
 
@@ -34,6 +40,13 @@ export interface ReleasePlan {
   /** Target status the order will be moved to. */
   targetStatus: "CANCELLED" | "EXPIRED";
   warnings: string[];
+  /**
+   * True when releasing would cancel a sell whose INJ is already in and whose
+   * NGN payout is still owed. Plain `/release confirm` must be refused;
+   * `/release confirm force` is the only way through, and even that is refused
+   * when Flutterwave already has a transfer.
+   */
+  requiresForce: boolean;
 }
 
 /** Statuses per side that still hold a treasury reservation. */
@@ -100,6 +113,7 @@ export async function planRelease(publicId: string): Promise<ReleasePlan> {
   }
 
   const warnings: string[] = [];
+  const requiresForce = releaseRequiresForce(order.orderType, order.status);
 
   // A captured payment means real NGN entered the FLW wallet. Releasing the
   // INJ reservation here is correct only if the operator refunds the payment
@@ -110,10 +124,44 @@ export async function planRelease(publicId: string): Promise<ReleasePlan> {
     );
   }
 
-  // A confirmed deposit means the customer's INJ is already in the treasury
-  // (USER_CLEARING_INJ). Freeing the NGN reservation without a payout plan
-  // takes the customer's INJ and gives nothing back.
-  if (order.orderType === "SELL" && ["DEPOSIT_CONFIRMED", "PAYOUT_PENDING", "PAYOUT_PROCESSING", "PAYOUT_FAILED", "DEPOSIT_MISMATCH", "MANUAL_REVIEW"].includes(order.status)) {
+  // Payout in flight: releasing cancels the order and the customer loses the
+  // INJ they already sent. Refuse outright when Flutterwave may already have
+  // the transfer. Otherwise require an explicit force confirm.
+  if (requiresForce) {
+    const payout = await prisma.payout.findUnique({ where: { orderId: order.id } });
+    if (payout?.flutterwaveId) {
+      throw new OrderError(
+        `Refusing release: this payout already has Flutterwave transfer ${payout.flutterwaveId}. Use Admin → Stuck Payouts → Sync status. Releasing would free NGN that may already be on its way.`,
+        "PAYOUT_IN_FLIGHT",
+      );
+    }
+    if (payout) {
+      for (const ref of referencesEverSent(payout)) {
+        const lookup = await lookupTransfersStrict(ref);
+        if (lookup.result === "error") {
+          throw new OrderError(
+            "Couldn't confirm with Flutterwave, try later.",
+            "FLW_UNKNOWN",
+          );
+        }
+        if (lookup.result === "found") {
+          const status = lookup.transfers[0]?.status ?? "unknown";
+          throw new OrderError(
+            `Refusing release: Flutterwave already has a transfer under ${ref} (${status}). Use Admin → Stuck Payouts → Sync status.`,
+            "PAYOUT_IN_FLIGHT",
+          );
+        }
+      }
+    }
+    const owed = payout ? koboToNgnString(payout.amountKobo) : koboToNgnString(ngnKobo);
+    warnings.push(sellPayoutReleaseWarning(owed));
+  } else if (
+    order.orderType === "SELL" &&
+    ["DEPOSIT_CONFIRMED", "DEPOSIT_MISMATCH", "MANUAL_REVIEW"].includes(order.status)
+  ) {
+    // A confirmed deposit means the customer's INJ is already in the treasury
+    // (USER_CLEARING_INJ). Freeing the NGN reservation without a payout plan
+    // takes the customer's INJ and gives nothing back.
     warnings.push(
       "A confirmed INJ deposit exists for this sell. Release only if the deposit will be returned or the payout re-planned — otherwise the customer loses funds.",
     );
@@ -129,7 +177,7 @@ export async function planRelease(publicId: string): Promise<ReleasePlan> {
   // automated expiry paths and the refund flow that follows it.
   const targetStatus: ReleasePlan["targetStatus"] = "CANCELLED";
 
-  return { order, injBase, ngnKobo, heldHuman, targetStatus, warnings };
+  return { order, injBase, ngnKobo, heldHuman, targetStatus, warnings, requiresForce };
 }
 
 /**

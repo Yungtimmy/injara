@@ -177,24 +177,35 @@ export function createBot(): Bot<MyContext> {
 
   // Admin: /release <publicId> — vet and release a stuck reservation.
   // Two-step: the first call shows the plan (order, held amount, warnings),
-  // /release confirm executes it. One-open-slot at a time so concurrent
-  // releases of different orders can't cross wires.
+  // /release confirm executes it. Orders already in a payout status need
+  // /release confirm force, because releasing cancels the NGN the customer
+  // is owed. One-open-slot at a time so concurrent releases can't cross wires.
   bot.command("release", async (ctx) => {
     if (!ctx.from || !isAdmin(ctx.from.id)) {
       return ctx.reply("Not authorized.");
     }
 
-    const arg = (ctx.match ?? "").trim();
+    const { parseReleaseCommand } = await import("../services/payout-retry-rules.js");
+    const parsed = parseReleaseCommand(String(ctx.match ?? ""));
     const pending = pendingReleases.get(ctx.from.id);
 
-    if (arg.toLowerCase() === "confirm") {
+    if (parsed.kind === "confirm") {
       if (!pending) {
         return ctx.reply("Nothing pending. Run /release <order-id> first.");
       }
-      pendingReleases.delete(ctx.from.id);
       try {
         const { planRelease, executeRelease } = await import("../services/admin-release.js");
         const plan = await planRelease(pending.publicId);
+        if (plan.requiresForce && !parsed.force) {
+          return ctx.reply(
+            [
+              "⛔ Refused. This payout is underway. Releasing CANCELS it and the customer loses their INJ.",
+              "Use Admin → Stuck Payouts → Retry payout instead.",
+              "Only if you are refunding their INJ: /release confirm force",
+            ].join("\n"),
+          );
+        }
+        pendingReleases.delete(ctx.from.id);
         const result = await executeRelease(plan);
         const parts: string[] = [];
         if (result.releasedInjBase > 0n) {
@@ -212,19 +223,23 @@ export function createBot(): Bot<MyContext> {
           ].join("\n"),
         );
       } catch (err) {
+        pendingReleases.delete(ctx.from.id);
         const { friendlyOrderError } = await import("../services/orders.js");
         await ctx.reply(friendlyOrderError(err));
       }
       return;
     }
 
-    if (!arg) {
+    if (parsed.kind === "usage") {
       return ctx.reply(
         [
           "Usage: /release <order-id>",
           "",
           "Vets a stuck order and shows what it holds. Follow with",
           "/release confirm to move the reservation back to available.",
+          "Payouts already underway need /release confirm force, and only",
+          "when you are refunding the customer's INJ. Prefer Stuck Payouts →",
+          "Retry payout.",
           "",
           "Tip: /reservations lists orders currently holding funds.",
         ].join("\n"),
@@ -233,7 +248,7 @@ export function createBot(): Bot<MyContext> {
 
     try {
       const { planRelease } = await import("../services/admin-release.js");
-      const plan = await planRelease(arg);
+      const plan = await planRelease(parsed.publicId);
       pendingReleases.set(ctx.from.id, {
         publicId: plan.order.publicId,
         fromStatus: plan.order.status,
@@ -247,12 +262,33 @@ export function createBot(): Bot<MyContext> {
       if (plan.warnings.length > 0) {
         lines.push("", "⚠️ Warnings:", ...plan.warnings.map((w) => `• ${w}`));
       }
-      lines.push("", `Send /release confirm to execute.`);
+      lines.push(
+        "",
+        plan.requiresForce
+          ? "Send /release confirm force to execute. Plain /release confirm will be refused."
+          : "Send /release confirm to execute.",
+      );
       await ctx.reply(lines.join("\n"));
     } catch (err) {
       const { friendlyOrderError } = await import("../services/orders.js");
       await ctx.reply(friendlyOrderError(err));
     }
+  });
+
+  bot.command("retrypayout", async (ctx) => {
+    const { handleRetryPayoutCommand } = await import("./admin/payouts.js");
+    await handleRetryPayoutCommand(ctx);
+  });
+
+  bot.command("testalert", async (ctx) => {
+    if (!ctx.from || !isAdmin(ctx.from.id)) {
+      return ctx.reply("Not authorized.");
+    }
+    const { notifyAdmin } = await import("../services/notifications.js");
+    await notifyAdmin(`Test alert from /testalert by ${ctx.from.id}`);
+    await ctx.reply(
+      "Test alert sent. If ADMIN_ALERT_CHAT_ID is unset, it goes to each admin in ADMIN_TELEGRAM_IDS.",
+    );
   });
 
   // Admin: /reservations — list open orders currently holding treasury funds.

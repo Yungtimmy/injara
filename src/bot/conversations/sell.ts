@@ -1,5 +1,6 @@
 import type { MyContext, MyConversation } from "../bot.js";
-import { injBaseToHuman, koboToNgnString, injHumanToBase } from "../../domain/money.js";
+import { injBaseToHuman, injHumanToBase } from "../../domain/money.js";
+import { formatSellQuoteMessage } from "../sell-quote-text.js";
 import { createSellQuote, friendlyOrderError } from "../../services/orders.js";
 import { quoteConfirmKeyboard, mainMenu } from "../menus.js";
 import { prisma } from "../../db/prisma.js";
@@ -101,24 +102,7 @@ export async function sellConversation(
     return;
   }
 
-  const injHuman = injBaseToHuman(quote.injAmountBase);
-  const ngnHuman = koboToNgnString(BigInt(quote.ngnAmountKobo));
-  const feeHuman = koboToNgnString(BigInt(quote.feeKobo));
-  const payoutHuman = koboToNgnString(BigInt(quote.payableKobo));
-
-  const quoteMsg = [
-    "Sell Quote",
-    "",
-    `INJ Amount: ${injHuman} INJ`,
-    "",
-    `NGN Gross: NGN ${ngnHuman}`,
-    `Platform Fee: NGN ${feeHuman}`,
-    `You Receive: NGN ${payoutHuman}`,
-    "",
-    `Quote valid for 3 minutes`,
-    "",
-    `Order ID: ${quote.publicId}`,
-  ].join("\n");
+  const quoteMsg = formatSellQuoteMessage(quote);
 
   await ctx.reply(quoteMsg, {
     reply_markup: quoteConfirmKeyboard(quote.publicId),

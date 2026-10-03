@@ -47,6 +47,15 @@ export async function buildServer() {
 
   app.get("/readyz", async (_req, reply) => {
     try {
+      const env = getEnv();
+      if (env.FLW_ENV === "live") {
+        const chat = env.ADMIN_ALERT_CHAT_ID.trim();
+        const admins = env.ADMIN_TELEGRAM_IDS.split(",").map((id) => id.trim()).filter(Boolean);
+        if (!chat && admins.length === 0) {
+          reply.code(503);
+          return { status: "not ready", error: "admin alerts have no destination" };
+        }
+      }
       await prisma.$queryRaw`SELECT 1`;
       const redis = getRedis();
       const pong = await redis.ping();

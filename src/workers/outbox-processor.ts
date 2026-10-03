@@ -6,13 +6,14 @@ import { processPayoutNgn } from "./processors/payout-ngn.js";
 import {
   notifyBuyComplete,
   notifySellComplete,
-  notifyAdmin,
 } from "../services/notifications.js";
+import { alertDeadLetteredJob } from "../services/dead-letter-alert.js";
+import { OUTBOX_MAX_ATTEMPTS } from "../config/constants.js";
 import { completePayoutFromWebhook } from "./processors/payout-ngn.js";
 
 const log = childLogger({ worker: "outbox" });
 
-const MAX_ATTEMPTS = 5;
+const MAX_ATTEMPTS = OUTBOX_MAX_ATTEMPTS;
 const LEASE_STALE_MS = 5 * 60 * 1000; // reclaim jobs whose worker died mid-flight
 const BACKOFF_STEPS_SEC = [10, 30, 120, 600] as const;
 
@@ -110,11 +111,12 @@ export async function processOutboxJob(job: any): Promise<void> {
           lastError: `DEAD LETTER after ${attempts} attempts: ${(err as Error).message}`,
           lockedAt: null,
           lockedBy: null,
+          deadLetteredAt: new Date(),
         },
       });
-      await notifyAdmin(
-        `Outbox job dead-lettered\nKind: ${job.kind}\nJob: ${job.id}\nError: ${(err as Error).message}`,
-      ).catch(() => {});
+      await alertDeadLetteredJob(job, (err as Error).message).catch((alertErr) => {
+        log.error({ alertErr, jobId: job.id }, "Dead-letter alert failed");
+      });
     } else {
       const delaySec = BACKOFF_STEPS_SEC[Math.min(attempts - 1, BACKOFF_STEPS_SEC.length - 1)]!;
       log.warn(

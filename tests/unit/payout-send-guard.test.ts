@@ -1,0 +1,175 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const m = vi.hoisted(() => {
+  const orderUpdate = vi.fn();
+  const payoutUpdate = vi.fn();
+  const lookupTransfersStrict = vi.fn();
+  const initiateTransfer = vi.fn();
+  const decryptAccountNumber = vi.fn();
+  const notifyAdmin = vi.fn();
+  return {
+    orderUpdate,
+    payoutUpdate,
+    lookupTransfersStrict,
+    initiateTransfer,
+    decryptAccountNumber,
+    notifyAdmin,
+    prisma: {
+      order: {
+        findUniqueOrThrow: vi.fn(),
+        findUnique: vi.fn(),
+        update: orderUpdate,
+      },
+      payout: {
+        findUnique: vi.fn(),
+        findMany: vi.fn(),
+        update: payoutUpdate,
+      },
+      $transaction: vi.fn(),
+    },
+  };
+});
+
+vi.mock("../../src/db/prisma.js", () => ({ prisma: m.prisma }));
+vi.mock("../../src/services/flutterwave.js", () => ({
+  lookupTransfersStrict: m.lookupTransfersStrict,
+  initiateTransfer: m.initiateTransfer,
+}));
+vi.mock("../../src/services/banking.js", () => ({
+  decryptAccountNumber: m.decryptAccountNumber,
+}));
+vi.mock("../../src/services/notifications.js", () => ({
+  notifyAdmin: m.notifyAdmin,
+}));
+vi.mock("../../src/services/ledger.js", () => ({ postTx: vi.fn() }));
+vi.mock("../../src/utils/logger.js", () => ({
+  childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
+}));
+
+import { completePayoutFromWebhook, processPayoutNgn } from "../../src/workers/processors/payout-ngn.js";
+
+const order = {
+  id: "ord1",
+  publicId: "SELL-20261003-65B1",
+  status: "PAYOUT_PROCESSING",
+  orderType: "SELL",
+  bankAccountId: "bank1",
+  injAmountBase: "1000000000000000000",
+  ngnAmountKobo: 1_021_552n,
+  feeKobo: 20_432n,
+};
+
+const payout = {
+  id: "po1",
+  orderId: "ord1",
+  status: "PENDING",
+  flutterwaveId: null,
+  flutterwaveReference: "injara_po_sell_20261003_65b1_r2",
+  previousReferences: ["injara_po_sell_20261003_65b1"],
+  amountKobo: 1_000_045n,
+  accountBank: "058",
+  retryCount: 1,
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  m.prisma.order.findUniqueOrThrow.mockResolvedValue(order);
+  m.prisma.payout.findUnique.mockResolvedValue(payout);
+  m.orderUpdate.mockResolvedValue(order);
+  m.payoutUpdate.mockResolvedValue(payout);
+  m.decryptAccountNumber.mockResolvedValue("0123456789");
+  m.notifyAdmin.mockResolvedValue(undefined);
+});
+
+describe("processPayoutNgn lookup guard", () => {
+  it("does not send when a reference lookup fails", async () => {
+    m.lookupTransfersStrict.mockResolvedValue({ result: "error", reason: "HTTP 403" });
+
+    await expect(processPayoutNgn({ payload: { orderId: "ord1" } })).rejects.toThrow(
+      /Couldn't confirm with Flutterwave/,
+    );
+
+    expect(m.initiateTransfer).not.toHaveBeenCalled();
+    expect(m.decryptAccountNumber).not.toHaveBeenCalled();
+    expect(m.lookupTransfersStrict).toHaveBeenCalledWith("injara_po_sell_20261003_65b1");
+    expect(m.lookupTransfersStrict).toHaveBeenCalledWith("injara_po_sell_20261003_65b1_r2");
+  });
+
+  it("does not send when an earlier reference already has a transfer", async () => {
+    m.lookupTransfersStrict.mockImplementation(async (reference: string) => {
+      if (reference.endsWith("_r2")) return { result: "none" };
+      return {
+        result: "found",
+        transfers: [{ id: 42, reference, status: "successful" }],
+      };
+    });
+
+    await processPayoutNgn({ payload: { orderId: "ord1" } });
+
+    expect(m.initiateTransfer).not.toHaveBeenCalled();
+  });
+
+  it("sends only after every reference comes back empty", async () => {
+    m.lookupTransfersStrict.mockResolvedValue({ result: "none" });
+    m.initiateTransfer.mockResolvedValue({ id: 99, reference: payout.flutterwaveReference, status: "NEW" });
+
+    await processPayoutNgn({ payload: { orderId: "ord1" } });
+
+    expect(m.initiateTransfer).toHaveBeenCalledWith(
+      expect.objectContaining({ reference: "injara_po_sell_20261003_65b1_r2" }),
+    );
+  });
+});
+
+describe("completePayoutFromWebhook earlier references", () => {
+  it("looks up previous references, not only the current one", async () => {
+    m.prisma.payout.findMany.mockResolvedValue([]);
+
+    await completePayoutFromWebhook("injara_po_sell_20261003_65b1", "successful", "42");
+
+    expect(m.prisma.payout.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          OR: [
+            { flutterwaveReference: "injara_po_sell_20261003_65b1" },
+            { previousReferences: { has: "injara_po_sell_20261003_65b1" } },
+          ],
+        },
+      }),
+    );
+    expect(m.prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("completes a late success that matches an earlier reference", async () => {
+    const tx = {
+      payout: { update: vi.fn().mockResolvedValue({ retryCount: 1, flutterwaveId: "42" }) },
+      order: { update: vi.fn().mockResolvedValue(order) },
+      outboxJob: { create: vi.fn().mockResolvedValue({}) },
+      $executeRaw: vi.fn(),
+      treasuryState: { findUnique: vi.fn().mockResolvedValue(null) },
+    };
+    m.prisma.$transaction.mockImplementation(async (fn: (client: typeof tx) => Promise<void>) => fn(tx));
+    m.prisma.payout.findMany.mockResolvedValue([
+      { ...payout, flutterwaveId: null, status: "PENDING" },
+    ]);
+    m.prisma.order.findUniqueOrThrow.mockResolvedValue(order);
+
+    await completePayoutFromWebhook("injara_po_sell_20261003_65b1", "SUCCESSFUL", "42");
+
+    expect(m.prisma.$transaction).toHaveBeenCalled();
+    expect(tx.order.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "COMPLETED" }) }),
+    );
+  });
+
+  it("stops when the webhook transfer id differs from the one already stored", async () => {
+    m.prisma.payout.findMany.mockResolvedValue([
+      { ...payout, status: "PENDING", flutterwaveId: "42" },
+    ]);
+
+    await completePayoutFromWebhook("injara_po_sell_20261003_65b1", "successful", "99");
+
+    expect(m.notifyAdmin).toHaveBeenCalledWith(expect.stringContaining("POSSIBLE DOUBLE PAYOUT"));
+    expect(m.prisma.$transaction).not.toHaveBeenCalled();
+  });
+});

@@ -31,6 +31,7 @@ export function adminMenu(): InlineKeyboard {
     .text("Failed Orders", "a:failed")
     .text("Users", "a:users")
     .row()
+    .text("Stuck Payouts", "a:payouts")
     .text("Revenue", "a:revenue")
     .row()
     .text("Halt Trading", "a:halt")

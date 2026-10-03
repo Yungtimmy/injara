@@ -1,0 +1,109 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const flwFetch = vi.hoisted(() => vi.fn());
+
+vi.mock("../../src/services/flw-proxy.js", () => ({ flwFetch }));
+vi.mock("../../src/config/env.js", () => ({
+  getEnv: () => ({ FLW_SECRET_KEY: "sk_test" }),
+}));
+vi.mock("../../src/utils/logger.js", () => ({
+  childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
+}));
+
+import { lookupTransfersStrict } from "../../src/services/flutterwave.js";
+import { interpretTransferLookups } from "../../src/services/payout-lookup.js";
+
+function httpResponse(status: number, body: string) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => body,
+    json: async () => JSON.parse(body),
+  };
+}
+
+beforeEach(() => {
+  flwFetch.mockReset();
+});
+
+describe("lookupTransfersStrict", () => {
+  it("counts an empty success list as no transfer", async () => {
+    flwFetch.mockResolvedValue(httpResponse(200, JSON.stringify({ status: "success", data: [] })));
+    await expect(lookupTransfersStrict("injara_po_sell_20261003_65b1")).resolves.toEqual({
+      result: "none",
+    });
+  });
+
+  it("returns the transfer when Flutterwave lists one", async () => {
+    flwFetch.mockResolvedValue(
+      httpResponse(200, JSON.stringify({
+        status: "success",
+        data: [{ id: 42, reference: "ref", status: "successful" }],
+      })),
+    );
+    const lookup = await lookupTransfersStrict("ref");
+    expect(lookup.result).toBe("found");
+    if (lookup.result === "found") expect(lookup.transfers[0]?.id).toBe(42);
+  });
+
+  it("treats HTTP errors, bad JSON, error bodies, and thrown requests as unknown", async () => {
+    flwFetch.mockResolvedValueOnce(httpResponse(403, JSON.stringify({ status: "error", message: "blocked" })));
+    await expect(lookupTransfersStrict("ref")).resolves.toMatchObject({ result: "error" });
+
+    flwFetch.mockResolvedValueOnce(httpResponse(200, "<html>bad gateway</html>"));
+    await expect(lookupTransfersStrict("ref")).resolves.toEqual({ result: "error", reason: "non-JSON" });
+
+    flwFetch.mockResolvedValueOnce(httpResponse(200, JSON.stringify({ status: "error", message: "nope" })));
+    await expect(lookupTransfersStrict("ref")).resolves.toMatchObject({ result: "error", reason: "nope" });
+
+    flwFetch.mockRejectedValueOnce(new Error("The operation was aborted due to timeout"));
+    await expect(lookupTransfersStrict("ref")).resolves.toMatchObject({
+      result: "error",
+      reason: expect.stringContaining("timeout"),
+    });
+  });
+});
+
+describe("interpretTransferLookups", () => {
+  it("stops on the first failed lookup instead of treating it as nothing found", () => {
+    const decision = interpretTransferLookups([
+      { reference: "old", lookup: { result: "error", reason: "timeout" } },
+      { reference: "current", lookup: { result: "none" } },
+    ]);
+    expect(decision).toEqual({ action: "unknown", reference: "old", reason: "timeout" });
+  });
+
+  it("refuses to send when any earlier reference already has a transfer", () => {
+    const decision = interpretTransferLookups([
+      {
+        reference: "old",
+        lookup: { result: "found", transfers: [{ id: 7, reference: "old", status: "successful" }] },
+      },
+      { reference: "current", lookup: { result: "none" } },
+    ]);
+    expect(decision.action).toBe("existing");
+  });
+
+  it("flags two transfers as a possible double payout", () => {
+    const decision = interpretTransferLookups([
+      {
+        reference: "old",
+        lookup: { result: "found", transfers: [{ id: 7, reference: "old", status: "successful" }] },
+      },
+      {
+        reference: "current",
+        lookup: { result: "found", transfers: [{ id: 8, reference: "current", status: "NEW" }] },
+      },
+    ]);
+    expect(decision.action).toBe("double");
+  });
+
+  it("sends only when every reference comes back empty", () => {
+    expect(
+      interpretTransferLookups([
+        { reference: "old", lookup: { result: "none" } },
+        { reference: "current", lookup: { result: "none" } },
+      ]).action,
+    ).toBe("send");
+  });
+});

@@ -1,6 +1,6 @@
 import { getEnv } from "../config/env.js";
 import { childLogger } from "../utils/logger.js";
-import { flwFetch } from "./flw-proxy.js";
+import { flwFetch, type FlwHttpResponse } from "./flw-proxy.js";
 
 const log = childLogger({ service: "flutterwave" });
 
@@ -244,6 +244,59 @@ export interface FlwTransfer {
   complete_message?: string;
 }
 
+export type TransferLookup =
+  | { result: "found"; transfers: FlwTransfer[] }
+  | { result: "none" }
+  | { result: "error"; reason: string };
+
+/**
+ * Strict "was this reference already sent?" check.
+ * "No transfer" counts only for HTTP 200 with status "success" and an empty list.
+ * Timeouts, non-JSON, non-200, and any other body are errors — callers must
+ * not treat those as permission to send money.
+ */
+export async function lookupTransfersStrict(reference: string): Promise<TransferLookup> {
+  let response: FlwHttpResponse;
+  try {
+    response = await flwFetch(
+      `${FLW_BASE}/transfers?reference=${encodeURIComponent(reference)}`,
+      {
+        headers: headers(),
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+  } catch (err) {
+    return { result: "error", reason: (err as Error).message || "request failed" };
+  }
+
+  if (!response.ok || response.status !== 200) {
+    return { result: "error", reason: `HTTP ${response.status}` };
+  }
+
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (err) {
+    return { result: "error", reason: (err as Error).message || "empty body" };
+  }
+
+  let data: { status?: string; message?: string; data?: unknown };
+  try {
+    data = JSON.parse(text) as { status?: string; message?: string; data?: unknown };
+  } catch {
+    return { result: "error", reason: "non-JSON" };
+  }
+
+  if (data.status !== "success") {
+    return { result: "error", reason: data.message || `status ${data.status ?? "missing"}` };
+  }
+  if (!Array.isArray(data.data)) {
+    return { result: "error", reason: "missing data list" };
+  }
+  if (data.data.length === 0) return { result: "none" };
+  return { result: "found", transfers: data.data as FlwTransfer[] };
+}
+
 export async function initiateTransfer(args: {
   bankCode: string;
   accountNumber: string;
@@ -279,8 +332,12 @@ export async function initiateTransfer(args: {
   };
 
   if (data.status === "error" && data.message?.includes("Duplicate reference")) {
-    const existing = await getTransferByReference(args.reference);
-    return existing;
+    const existing = await lookupTransfersStrict(args.reference);
+    if (existing.result === "found") return existing.transfers[0]!;
+    const detail = existing.result === "error" ? existing.reason : "empty list";
+    throw new Error(
+      `FLW duplicate reference but transfer lookup was ${existing.result} (${detail}) for ${args.reference}`,
+    );
   }
 
   if (data.status !== "success") {

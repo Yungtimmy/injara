@@ -8,6 +8,27 @@ export const DUST_THRESHOLD_INJ_BASE =
 
 export const FLW_PAYOUT_FEE_KOBO = 1075n; // ₦10.75 fallback
 
+/** Outbox poller stops claiming a job once attempts reach this. */
+export const OUTBOX_MAX_ATTEMPTS = 5;
+
+/**
+ * Highest admin-retry suffix. The original reference has none; the first
+ * retry is `_r2` (today's manual fix). `_r5` is the last one we'll mint.
+ */
+export const PAYOUT_RETRY_SUFFIX_CAP = 5;
+
+/** Ambiguous Flutterwave failures must sit this long after dead-letter before an admin retry. */
+export const PAYOUT_AMBIGUOUS_WAIT_MS = 30 * 60 * 1000;
+
+/** Re-alert admins about payouts stuck longer than this. */
+export const PAYOUT_STUCK_AFTER_MS = 15 * 60 * 1000;
+
+/** Cooldown between stuck-payout reminder alerts. */
+export const PAYOUT_STUCK_COOLDOWN_MS = 30 * 60 * 1000;
+
+/** An admin retry plan expires if it isn't confirmed within this window. */
+export const PAYOUT_RETRY_PLAN_TTL_MS = 5 * 60 * 1000;
+
 export const SUPPORT_COMMANDS = [
   "buy",
   "sell",
