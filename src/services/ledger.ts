@@ -14,7 +14,7 @@ export interface LedgerPosting {
 
 export async function post(
   bookTxId: string,
-  orderId: string,
+  orderId: string | null,
   postings: LedgerPosting[],
   idempotencySuffix: string,
 ): Promise<void> {
@@ -32,7 +32,7 @@ export async function post(
         asset: p.asset,
         amountBase: p.amountBase,
         direction: p.direction,
-        idempotencyKey: `${bookTxId}:${orderId}:${idempotencySuffix}:${i}:${p.account}:${p.direction}`,
+        idempotencyKey: `${bookTxId}:${orderId ?? "none"}:${idempotencySuffix}:${i}:${p.account}:${p.direction}`,
       },
     });
   }
@@ -44,7 +44,7 @@ export async function post(
 export async function postTx(
   tx: PrismaTransactionClient,
   bookTxId: string,
-  orderId: string,
+  orderId: string | null,
   postings: LedgerPosting[],
   idempotencySuffix: string,
 ): Promise<void> {
@@ -59,13 +59,34 @@ export async function postTx(
         asset: p.asset,
         amountBase: p.amountBase,
         direction: p.direction,
-        idempotencyKey: `${bookTxId}:${orderId}:${idempotencySuffix}:${i}:${p.account}:${p.direction}`,
+        idempotencyKey: `${bookTxId}:${orderId ?? "none"}:${idempotencySuffix}:${i}:${p.account}:${p.direction}`,
       },
     });
   }
 
   await assertBalancedTx(tx, bookTxId);
   log.debug({ bookTxId, orderId, count: postings.length }, "Ledger posted (tx)");
+}
+
+/**
+ * Post unless this bookTxId was already written. Callers that might replay
+ * (chargeback webhooks, the poller) use this. A unique violation aborts the
+ * surrounding Postgres transaction, so this checks first instead of catching.
+ */
+export async function postTxOnce(
+  tx: PrismaTransactionClient,
+  bookTxId: string,
+  orderId: string | null,
+  postings: LedgerPosting[],
+  idempotencySuffix: string,
+): Promise<boolean> {
+  const existing = await tx.ledgerEntry.findFirst({
+    where: { bookTxId },
+    select: { id: true },
+  });
+  if (existing) return false;
+  await postTx(tx, bookTxId, orderId, postings, idempotencySuffix);
+  return true;
 }
 
 async function assertBalancedTx(

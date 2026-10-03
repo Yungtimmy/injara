@@ -3,18 +3,26 @@ import { safeEqual } from "../../../utils/crypto.js";
 import { getEnv } from "../../../config/env.js";
 import { prisma } from "../../../db/prisma.js";
 import { childLogger } from "../../../utils/logger.js";
+import { outboxKindForFlwEvent } from "../../../domain/chargeback.js";
 
 const log = childLogger({ route: "flw-webhook" });
 
-interface FlwWebhook {
-  event: string;
-  data: {
-    id: number;
-    status: string;
-    amount: string;
-    currency: string;
-    tx_ref: string;
+export interface FlwWebhook {
+  event?: string;
+  data?: {
+    id?: number | string;
+    status?: string;
+    amount?: string | number;
+    currency?: string;
+    tx_ref?: string;
     reference?: string;
+    flw_ref?: string;
+    due_date?: string;
+    stage?: string;
+    type?: string;
+    comment?: string;
+    payment_type?: string;
+    created_at?: string;
   };
 }
 
@@ -33,7 +41,8 @@ export async function flutterwaveWebhook(app: FastifyInstance): Promise<void> {
       return reply.code(200).send({ ok: true });
     }
 
-    const fingerprint = `flutterwave:${payload.data.id}:${payload.event}:${payload.data.status}`;
+    const data = payload.data;
+    const fingerprint = `flutterwave:${data.id}:${payload.event}:${data.status}`;
 
     try {
       await prisma.$transaction(async (tx: any) => {
@@ -66,12 +75,12 @@ export async function flutterwaveWebhook(app: FastifyInstance): Promise<void> {
           data: {
             fingerprint,
             provider: "flutterwave",
-            event: payload.event,
+            event: payload.event ?? "unknown",
             payload: payload as any,
             signatureValid: true,
-            flwId: String(payload.data.id ?? ""),
-            txRef: payload.data.tx_ref ?? payload.data.reference ?? null,
-            status: payload.data.status ?? null,
+            flwId: String(data.id ?? ""),
+            txRef: data.tx_ref ?? data.reference ?? null,
+            status: data.status ?? null,
           },
         });
 
@@ -89,26 +98,8 @@ export async function flutterwaveWebhook(app: FastifyInstance): Promise<void> {
   });
 }
 
-function outboxKind(payload: FlwWebhook): string {
-  if (
-    payload.event === "charge.completed" &&
-    payload.data?.status === "successful"
-  ) {
-    return "process-flw-charge";
-  }
-  if (payload.event === "charge.completed") {
-    return "ignore-flw-charge-attempt";
-  }
-  if (payload.event === "transfer.completed") {
-    return "process-flw-transfer";
-  }
-  if (
-    payload.event === "chargeback.created" ||
-    payload.event === "chargeback.updated"
-  ) {
-    return "process-flw-chargeback";
-  }
-  return "ignore-flw-unknown";
+export function outboxKind(payload: FlwWebhook): string {
+  return outboxKindForFlwEvent(payload.event, payload.data?.status);
 }
 
 async function ensureOutbox(
@@ -117,16 +108,20 @@ async function ensureOutbox(
   payload: FlwWebhook,
 ): Promise<void> {
   const kind = outboxKind(payload);
-  await tx.outboxJob.upsert({
-    where: {
-      id: webhookEventId,
-    },
-    create: {
+  // Outbox ids are cuids and never equal the webhook id, so an upsert on
+  // `id` used to insert a fresh job on every redelivery. Look up by the
+  // webhook id instead. The webhook row is already locked by the caller.
+  const existing = await tx.outboxJob.findFirst({
+    where: { webhookEventId },
+    select: { id: true },
+  });
+  if (existing) return;
+  await tx.outboxJob.create({
+    data: {
       kind,
       payload: { webhookEventId },
       webhookEventId,
     },
-    update: {},
   });
 }
 

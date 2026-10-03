@@ -21,6 +21,8 @@ export async function handleCallbacks(ctx: MyContext): Promise<void> {
     await handleQuoteCallback(ctx, data.slice(2));
   } else if (data.startsWith("a:")) {
     await handleAdminCallback(ctx, data.slice(2));
+  } else if (data.startsWith("cb:") || data.startsWith("cd:")) {
+    await handleDisputeCallback(ctx, data);
   }
 }
 
@@ -207,15 +209,32 @@ export async function replyRecentOrders(ctx: MyContext): Promise<void> {
     return;
   }
 
+  const disputed = new Set(
+    (
+      await prisma.chargebackEvent.findMany({
+        where: {
+          orderId: { in: orders.map((o) => o.id) },
+          status: { in: ["initiated", "pending", "accepted", "declined"] },
+          outcome: null,
+        },
+        select: { orderId: true },
+      })
+    )
+      .map((row) => row.orderId)
+      .filter((id): id is string => !!id),
+  );
+
   const lines = orders.map((o) => {
     const inj = injBaseToHuman(o.injAmountBase);
+    const status =
+      o.status === "COMPLETED" && disputed.has(o.id) ? "COMPLETED (disputed)" : o.status;
     // NGN that changed hands for the user: BUY = amount charged,
     // SELL = payout received (net of platform + FLW fees).
     const ngn =
       o.orderType === "BUY"
         ? koboToNgnString(o.ngnAmountKobo)
         : koboToNgnString(sellPayoutFromOrder(o, FLW_PAYOUT_FEE_KOBO));
-    return `${o.publicId} | ${o.orderType} | ${o.status} | ${inj} INJ | NGN ${ngn}`;
+    return `${o.publicId} | ${o.orderType} | ${status} | ${inj} INJ | NGN ${ngn}`;
   });
 
   await ctx.reply(
@@ -233,7 +252,7 @@ export async function replyHelp(ctx: MyContext): Promise<void> {
     "1. Click 'Buy INJ' or send /buy",
     "2. Enter amount of INJ you want",
     "3. Confirm the quote (locked for 3 minutes)",
-    "4. Pay via Flutterwave (card, bank transfer, USSD)",
+    "4. Pay via Flutterwave (bank transfer or USSD). Card is available only after our team verifies your account.",
     "5. INJ is sent to your Injective address automatically",
     "",
     "Sell INJ:",
@@ -401,9 +420,118 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
       await ctx.reply("✅ Trading resumed.");
       break;
     }
+    case "cb": {
+      const { listOpenChargebacks, formatChargebackListLine } = await import("../services/chargebacks.js");
+      const rows = await listOpenChargebacks();
+      if (rows.length === 0) {
+        await ctx.reply("No open chargebacks.\n\n/cb_add <flwId> pulls one from Flutterwave.");
+        return;
+      }
+      await ctx.reply(
+        ["Open chargebacks (soonest deadline first)", "", ...rows.map(formatChargebackListLine)].join("\n"),
+      );
+      break;
+    }
+    case "card": {
+      const view = await buildCardAccessView();
+      await ctx.reply(view.text, view.keyboard ? { reply_markup: view.keyboard } : undefined);
+      break;
+    }
     default:
       await ctx.reply(`Admin action: ${action}`);
   }
+}
+
+async function handleDisputeCallback(ctx: MyContext, data: string): Promise<void> {
+  if (!ctx.from || !isAdmin(ctx.from.id)) {
+    await ctx.reply("Not authorized.");
+    return;
+  }
+  const { stageCardAction, stageChargebackAction } = await import("./admin/dispute-commands.js");
+  const { getEnv } = await import("../config/env.js");
+  const confirmHint = getEnv().REQUIRE_ADMIN_2FA
+    ? "confirm <authenticator code>"
+    : "confirm";
+
+  if (data.startsWith("cd:")) {
+    const [, mode, userId] = data.split(":");
+    if (!userId || (mode !== "on" && mode !== "off")) return;
+    const { trustSnapshot } = await import("../services/card-access.js");
+    const snapshot = await trustSnapshot(userId);
+    stageCardAction(ctx.from.id, {
+      userId,
+      enabled: mode === "on",
+      reason: mode === "on" ? "Enabled from the Card Access menu" : "Disabled from the Card Access menu",
+      snapshot,
+    });
+    await ctx.reply(`Plan: turn card ${mode} for that user.\nSend /card ${confirmHint} to apply.`);
+    return;
+  }
+
+  const [, action, chargebackId] = data.split(":");
+  if (!chargebackId) return;
+  const row = await prisma.chargebackEvent.findUnique({ where: { id: chargebackId } });
+  if (!row) {
+    await ctx.reply("That chargeback is no longer on file.");
+    return;
+  }
+  if (action === "ev") {
+    const { buildChargebackAlert } = await import("../services/chargebacks.js");
+    await ctx.reply(await buildChargebackAlert(row.id));
+    return;
+  }
+  if (action === "acc") {
+    stageChargebackAction(ctx.from.id, { flwId: row.flwId, action: "accept" });
+    await ctx.reply(`Plan: accept chargeback ${row.flwId}.\nSend /cb_accept ${confirmHint} to apply.`);
+    return;
+  }
+  if (action === "unf") {
+    stageChargebackAction(ctx.from.id, { flwId: row.flwId, action: "unfreeze" });
+    await ctx.reply(`Plan: unfreeze the user on ${row.flwId}. Card stays off.\nSend /cb_unfreeze ${confirmHint} to apply.`);
+    return;
+  }
+  await ctx.reply(`Decline with a proof link:\n/cb_decline ${row.flwId} https://...`);
+}
+
+async function buildCardAccessView(): Promise<{
+  text: string;
+  keyboard?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+}> {
+  const { listCardCandidates, listCardEnabled } = await import("../services/card-access.js");
+  const [candidates, enabled] = await Promise.all([
+    listCardCandidates(15),
+    listCardEnabled(15),
+  ]);
+  const lines = ["Card access", ""];
+  const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+  if (candidates.length === 0) {
+    lines.push("Candidates: none match the suggested criteria right now.");
+  } else {
+    lines.push("Candidates (suggested criteria, you still decide):");
+    for (const user of candidates) {
+      const name = user.username ? `@${user.username}` : user.telegramId;
+      lines.push(
+        `  ${name} | ${user.snapshot.completedBankOrUssd} bank/USSD | ${user.snapshot.accountAgeDays}d`,
+      );
+      keyboard.push([{ text: `Enable ${name}`, callback_data: `cd:on:${user.id}` }]);
+    }
+  }
+  lines.push("");
+  if (enabled.length === 0) {
+    lines.push("Enabled: none.");
+  } else {
+    lines.push("Enabled:");
+    for (const user of enabled) {
+      const name = user.username ? `@${user.username}` : user.telegramId;
+      lines.push(`  ${name}`);
+      keyboard.push([{ text: `Disable ${name}`, callback_data: `cd:off:${user.id}` }]);
+    }
+  }
+  lines.push("", "Or: /card <telegram id or @username> on|off <reason>");
+  return {
+    text: lines.join("\n"),
+    keyboard: keyboard.length > 0 ? { inline_keyboard: keyboard } : undefined,
+  };
 }
 
 async function buildUsersStats(): Promise<string> {
@@ -490,12 +618,31 @@ async function buildRevenueStats(): Promise<string> {
   const buys = await prisma.order.count({ where: { status: "COMPLETED", orderType: "BUY" } });
   const sells = completed - buys;
 
+  const lossEntries = await prisma.ledgerEntry.findMany({
+    where: {
+      account: { in: ["CHARGEBACK_LOSS_NGN", "CHARGEBACK_FEES_NGN"] },
+      direction: "debit",
+    },
+    select: { amountBase: true, createdAt: true, account: true },
+  });
+  let lossAll = 0n;
+  let loss7d = 0n;
+  for (const entry of lossEntries) {
+    const amt = BigInt(entry.amountBase);
+    lossAll += amt;
+    if (now - entry.createdAt.getTime() <= 7 * 24 * 3600 * 1000) loss7d += amt;
+  }
+  const netAll = totalFees > lossAll ? totalFees - lossAll : 0n;
+
   return [
     "💰 Revenue (platform fees)",
     "",
     `Fees 24h: NGN ${koboToNgnString(fees24h)}`,
     `Fees 7d: NGN ${koboToNgnString(fees7d)}`,
     `Fees all-time: NGN ${koboToNgnString(totalFees)}`,
+    `Chargeback losses 7d: NGN ${koboToNgnString(loss7d)}`,
+    `Chargeback losses all-time: NGN ${koboToNgnString(lossAll)}`,
+    `Net fees (fees − chargeback losses): NGN ${koboToNgnString(netAll)}`,
     "",
     `Completed orders: ${completed} (B${buys}/S${sells})`,
   ].join("\n");

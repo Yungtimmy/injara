@@ -55,6 +55,9 @@ enum LedgerAccount {
   USER_CLEARING_INJ
   EXTERNAL_USER_INJ
   EXTERNAL_USER_NGN
+  CHARGEBACK_HOLD_NGN
+  CHARGEBACK_LOSS_NGN
+  CHARGEBACK_FEES_NGN
 }
 
 enum Asset {
@@ -80,6 +83,11 @@ model User {
   isBanned      Boolean   @default(false) @map("is_banned")
   riskScore     Int       @default(0) @map("risk_score")
   kycStatus     String    @default("none") @map("kyc_status")
+  /// Admin unlock for card checkout. Off for every new user (D1).
+  cardEnabled   Boolean   @default(false) @map("card_enabled")
+  cardEnabledAt DateTime? @map("card_enabled_at")
+  cardEnabledBy String?   @map("card_enabled_by")
+  cardNote      String?   @map("card_note")
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
   orders        Order[]
@@ -87,6 +95,7 @@ model User {
   riskFlags     RiskFlag[]
   auditLogs     AuditLog[]
   supportTickets SupportTicket[]
+  chargebacks   ChargebackEvent[]
   @@index([injAddress])
   @@map("users")
 }
@@ -109,6 +118,13 @@ model Order {
   paymentReference     String?     @unique @map("payment_reference")
   paymentLink          String?     @map("payment_link")
   flwTransactionId     String?     @map("flw_transaction_id")
+  flwRef               String?     @map("flw_ref")
+  /// card | bank_transfer | ussd | account, from verify or charge.completed.
+  paymentType          String?     @map("payment_type")
+  /// Verify response (or webhook data) kept for chargeback evidence.
+  paymentMeta          Json?       @map("payment_meta")
+  /// Snapshot of whether this checkout was allowed to take a card.
+  cardAllowed          Boolean     @default(false) @map("card_allowed")
   refundReference      String?     @map("refund_reference")
   txHash               String?     @map("tx_hash")
   broadcastTxHash      String?     @map("broadcast_tx_hash")
@@ -151,6 +167,7 @@ model Order {
   @@index([status, quoteExpiresAt])
   @@index([status, paymentWindowEndsAt])
   @@index([status, depositWindowEndsAt])
+  @@index([flwRef])
   @@map("orders")
 }
 
@@ -270,15 +287,37 @@ model WebhookEvent {
 }
 
 model ChargebackEvent {
-  id        String   @id @default(cuid())
-  flwId     String   @unique @map("flw_id")
-  orderId   String?  @map("order_id")
-  txRef     String?  @map("tx_ref")
-  status    String
-  amountKobo BigInt? @map("amount_kobo")
-  payload   Json
-  createdAt DateTime @default(now()) @map("created_at")
-  order     Order?   @relation(fields: [orderId], references: [id])
+  id                String    @id @default(cuid())
+  flwId             String    @unique @map("flw_id")
+  orderId           String?   @map("order_id")
+  txRef             String?   @map("tx_ref")
+  status            String
+  amountKobo        BigInt?   @map("amount_kobo")
+  payload           Json
+  createdAt         DateTime  @default(now()) @map("created_at")
+  userId            String?   @map("user_id")
+  flwRef            String?   @map("flw_ref")
+  flwTransactionId  String?   @map("flw_transaction_id")
+  stage             String?
+  type              String?
+  reason            String?
+  dueAt             DateTime? @map("due_at")
+  flwCreatedAt      DateTime? @map("flw_created_at")
+  responseAction    String?   @map("response_action")
+  responseComment   String?   @map("response_comment")
+  proofUrl          String?   @map("proof_url")
+  respondedAt       DateTime? @map("responded_at")
+  respondedBy       String?   @map("responded_by")
+  outcome           String?
+  resolvedAt        DateTime? @map("resolved_at")
+  lossKobo          BigInt    @default(0) @map("loss_kobo")
+  recoveredInjBase  String    @default("0") @map("recovered_inj_base")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+  order             Order?    @relation(fields: [orderId], references: [id])
+  user              User?     @relation(fields: [userId], references: [id])
+  @@index([status, dueAt])
+  @@index([userId])
+  @@index([flwRef])
   @@map("chargeback_events")
 }
 

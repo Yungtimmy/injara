@@ -29,11 +29,17 @@ export async function withdrawConversation(
 
   // Freeze the current balance for display.
   let balanceHuman = "0";
+  let availabilityLine: string | null = null;
   try {
     const q = await conversation.external(() => quoteWithdraw(user.id, "0.01"));
     balanceHuman = q.balanceHuman;
+    availabilityLine = q.availabilityLine;
   } catch (e) {
     const msg = (e as Error).message ?? "";
+    if (msg.includes("paused because of a payment dispute") || msg.includes("still on hold")) {
+      await ctx.reply(msg, { reply_markup: mainMenu() });
+      return;
+    }
     if (msg.includes("Minimum")) {
       // balance < min+fee; the message carries the specifics — surface a
       // friendlier line but continue so the user sees their balance via /start.
@@ -53,7 +59,7 @@ export async function withdrawConversation(
     [
       "Withdraw INJ",
       "",
-      `Available: ${balanceHuman} INJ`,
+      availabilityLine ?? `Available: ${balanceHuman} INJ`,
       `Network fee: ${injBaseToHuman(WITHDRAW_FEE_BASE)} INJ`,
       "",
       "Enter the amount of INJ to withdraw (e.g. 0.05):",

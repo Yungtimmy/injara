@@ -19,12 +19,22 @@ export type FlutterwaveProxyStatus =
   | { enabled: false; host: null; scope: FlutterwaveProxyScope }
   | { enabled: true; host: string; scope: FlutterwaveProxyScope };
 
-type FetchInit = {
+/**
+ * `proxy: "required"` forces the whitelisted proxy whenever one is
+ * configured, even when FLW_PROXY_SCOPE is `transfers` and the path is
+ * not on the allow-list. Dispute accept and decline use this: PUT
+ * /v3/chargebacks/{id} moves money and is not a transfer or a refund.
+ * The field is stripped before undici.
+ */
+export type FlwFetchInit = {
   method?: string;
   headers?: Record<string, string>;
   body?: string;
   signal?: AbortSignal;
+  proxy?: "required";
 };
+
+type FetchInit = Omit<FlwFetchInit, "proxy">;
 
 export type FlwHttpResponse = {
   ok: boolean;
@@ -207,15 +217,27 @@ async function fetchUsingProxy(
   }
 }
 
-/** Flutterwave API calls only. Direct when no proxy is configured, or when this path does not need the allow-listed IP. */
-export async function flwFetch(url: string, init?: FetchInit): Promise<FlwHttpResponse> {
+/**
+ * Flutterwave API calls only. With scope `transfers` (the default) the
+ * proxy is used for allow-listed paths and for any call marked
+ * `proxy: "required"`. Scope `all` proxies every call. Direct when no
+ * proxy is configured.
+ */
+export async function flwFetch(url: string, init?: FlwFetchInit): Promise<FlwHttpResponse> {
   assertFlutterwaveHost(url);
+  const { proxy: proxyMode, ...httpInit } = init ?? {};
   const env = getEnv();
   const proxyUrl = resolveFlutterwaveProxyUrl(env);
   const scope = resolveFlutterwaveProxyScope(env);
   const useProxy =
-    !!proxyUrl && (scope === "all" || flutterwavePathNeedsWhitelistedIp(new URL(url).pathname));
-  return fetchUsingProxy(url, init, useProxy ? proxyUrl : undefined);
+    !!proxyUrl &&
+    (scope === "all" ||
+      proxyMode === "required" ||
+      flutterwavePathNeedsWhitelistedIp(new URL(url).pathname));
+  if (proxyMode === "required" && !proxyUrl) {
+    log.warn({ url }, "Flutterwave call requires the whitelisted proxy but none is configured");
+  }
+  return fetchUsingProxy(url, httpInit, useProxy ? proxyUrl : undefined);
 }
 
 /**

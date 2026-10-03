@@ -34,6 +34,9 @@ export function adminMenu(): InlineKeyboard {
     .text("Stuck Payouts", "a:payouts")
     .text("Revenue", "a:revenue")
     .row()
+    .text("Chargebacks", "a:cb")
+    .text("Card Access", "a:card")
+    .row()
     .text("Halt Trading", "a:halt")
     .text("Resume Trading", "a:resume");
 }

@@ -37,9 +37,26 @@ export async function buyConversation(
     log.warn({ address: user.injAddress }, "Failed to fetch INJ balance");
   }
 
+  let holdLine = "";
+  try {
+    const { cardHoldForUser } = await import("../../services/card-hold.js");
+    const { formatAvailableLine } = await import("../../domain/chargeback.js");
+    const hold = await conversation.external(() => cardHoldForUser(user.id));
+    if (hold.heldBase > 0n) {
+      holdLine = formatAvailableLine({
+        balanceBase: userInjBalanceBase,
+        heldBase: hold.heldBase,
+        unlocksAt: hold.unlocksAt,
+      });
+    }
+  } catch {
+    log.warn({ userId: user.id }, "Card hold lookup failed");
+  }
+
   await ctx.reply(
     [
       `<b>BALANCE: ${injBaseToHuman(userInjBalanceBase)} INJ</b>`,
+      ...(holdLine ? [holdLine] : []),
       "",
       "Enter the amount of INJ you want to buy (e.g., 1.5):",
     ].join("\n"),
@@ -106,6 +123,12 @@ export async function buyConversation(
     `Total Payable: NGN ${payableHuman}`,
     "",
     `Quote valid for 3 minutes`,
+    ...(quote.cardOffered
+      ? []
+      : [
+          "",
+          "Pay by bank transfer or USSD. Card payments become available once your account is verified by our team.",
+        ]),
     "",
     `Order ID: ${quote.publicId}`,
   ].join("\n");

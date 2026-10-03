@@ -81,12 +81,17 @@ export interface WithdrawQuote {
   totalHuman: string;
   totalBase: string;
   balanceHuman: string;
+  availabilityLine: string;
 }
 
 export async function quoteWithdraw(
   userId: string,
   injHuman: string,
 ): Promise<WithdrawQuote> {
+  const { freezeBlock } = await import("./risk.js");
+  const frozen = await freezeBlock(userId);
+  if (frozen) throw new WithdrawError(frozen, "FROZEN");
+
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user?.injAddress || user.walletIndex === null) {
     throw new WithdrawError("No wallet found. Please /start first.", "NO_WALLET");
@@ -114,9 +119,21 @@ export async function quoteWithdraw(
       "BALANCE_UNAVAILABLE",
     );
   }
-  if (BigInt(balanceBase) < BigInt(totalBase)) {
+  const { cardHoldForUser } = await import("./card-hold.js");
+  const { formatAvailableLine } = await import("../domain/chargeback.js");
+  const hold = await cardHoldForUser(userId);
+  const line = formatAvailableLine({
+    balanceBase,
+    heldBase: hold.heldBase,
+    unlocksAt: hold.unlocksAt,
+  });
+  const spendable =
+    BigInt(balanceBase) > hold.heldBase ? BigInt(balanceBase) - hold.heldBase : 0n;
+  if (spendable < BigInt(totalBase)) {
     throw new WithdrawError(
-      `Insufficient balance. You need ${injBaseToHuman(totalBase)} INJ (amount + fee) but have ${injBaseToHuman(balanceBase)} INJ.`,
+      hold.heldBase > 0n
+        ? `That withdrawal uses INJ that is still on hold. ${line}`
+        : `Insufficient balance. You need ${injBaseToHuman(totalBase)} INJ (amount + fee) but have ${injBaseToHuman(balanceBase)} INJ.`,
       "INSUFFICIENT_BALANCE",
     );
   }
@@ -129,6 +146,7 @@ export async function quoteWithdraw(
     totalHuman: injBaseToHuman(totalBase),
     totalBase,
     balanceHuman: injBaseToHuman(balanceBase),
+    availabilityLine: line,
   };
 }
 
@@ -242,6 +260,30 @@ export async function pullSellDeposit(
   memo: string,
   injAmountBase: string,
 ): Promise<{ txHash: string }> {
+  const { freezeBlock } = await import("./risk.js");
+  const frozen = await freezeBlock(userId);
+  if (frozen) throw new WithdrawError(frozen, "FROZEN");
+
+  const { cardHoldForUser } = await import("./card-hold.js");
+  const { formatAvailableLine } = await import("../domain/chargeback.js");
+  const hold = await cardHoldForUser(userId);
+  if (hold.heldBase > 0n) {
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    const balanceBase = user?.injAddress ? await getBankBalance(user.injAddress) : "0";
+    const spendable =
+      BigInt(balanceBase) > hold.heldBase ? BigInt(balanceBase) - hold.heldBase : 0n;
+    if (spendable < BigInt(injAmountBase)) {
+      throw new WithdrawError(
+        `That sell uses INJ that is still on hold. ${formatAvailableLine({
+          balanceBase,
+          heldBase: hold.heldBase,
+          unlocksAt: hold.unlocksAt,
+        })}`,
+        "CARD_HOLD",
+      );
+    }
+  }
+
   const privateKey = await getUserPrivateKey(userId);
   const fromAddress = privateKey.toBech32();
 

@@ -15,6 +15,7 @@ export interface AdminAlertOptions {
   reply_markup?: {
     inline_keyboard: Array<Array<{ text: string; callback_data?: string; url?: string }>>;
   };
+  parse_mode?: "HTML";
 }
 
 async function sendMessage(chatId: string, text: string, options?: AdminAlertOptions): Promise<boolean> {
@@ -172,13 +173,12 @@ export async function notifySendInstructions(
 }
 
 /**
- * Deliver an admin alert. Uses ADMIN_ALERT_CHAT_ID when it is set. When it
- * is missing, or the group send fails, DM every id in ADMIN_TELEGRAM_IDS.
- * Never drops an alert on the floor just because the group chat is unset.
+ * Group chat when ADMIN_ALERT_CHAT_ID is set. When it is empty, or the
+ * group send fails, DM every id in ADMIN_TELEGRAM_IDS. Chargeback pages
+ * and payout alerts both use this.
  */
-export async function notifyAdmin(message: string, options?: AdminAlertOptions): Promise<void> {
+export async function deliverAdminAlert(text: string, options?: AdminAlertOptions): Promise<void> {
   const { chatId, adminIds } = adminAlertDestinations();
-  const text = `Admin Alert\n\n${message}`;
 
   if (!chatId && adminIds.length === 0) {
     log.error("admin alerts have no destination");
@@ -195,4 +195,29 @@ export async function notifyAdmin(message: string, options?: AdminAlertOptions):
   for (const id of adminIds) {
     await sendMessage(id, text, options);
   }
+}
+
+/**
+ * Deliver an admin alert. Uses ADMIN_ALERT_CHAT_ID when it is set. When it
+ * is missing, or the group send fails, DM every id in ADMIN_TELEGRAM_IDS.
+ * Never drops an alert on the floor just because the group chat is unset.
+ */
+export async function notifyAdmin(message: string, options?: AdminAlertOptions): Promise<void> {
+  await deliverAdminAlert(`Admin Alert\n\n${message}`, options);
+}
+
+export async function notifyUserText(telegramId: string, text: string): Promise<void> {
+  await sendMessage(telegramId, text);
+}
+
+/** Chargeback pages keep their own wording. Same destination rules as notifyAdmin. */
+export async function notifyChargebackAdmin(
+  message: string,
+  options?: { replyMarkup?: AdminAlertOptions["reply_markup"]; parseMode?: "HTML" },
+): Promise<void> {
+  const extra: AdminAlertOptions | undefined =
+    options?.replyMarkup || options?.parseMode
+      ? { reply_markup: options.replyMarkup, parse_mode: options.parseMode }
+      : undefined;
+  await deliverAdminAlert(message, extra);
 }

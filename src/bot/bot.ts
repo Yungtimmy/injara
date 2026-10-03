@@ -20,6 +20,7 @@ import { withdrawConversation } from "./conversations/withdraw.js";
 import { mainMenu, adminMenu } from "./menus.js";
 import { handleCallbacks } from "./callbacks.js";
 import { registerSlashCommands } from "./commands.js";
+import { registerDisputeCommands } from "./admin/dispute-commands.js";
 import { isAdmin } from "./admin/utils.js";
 import { assignWalletToUser } from "../services/wallet.js";
 
@@ -81,7 +82,7 @@ export function createBot(): Bot<MyContext> {
     });
 
     if (user.isBanned) {
-      return ctx.reply("Your account has been suspended. Contact support.");
+      return ctx.reply("Your account has been suspended. Contact support: t.me/tebasv2");
     }
 
     const env = getEnv();
@@ -348,6 +349,7 @@ export function createBot(): Bot<MyContext> {
 
   // /buy /sell /bank /orders /help /withdraw — same flows as the menu buttons.
   registerSlashCommands(bot);
+  registerDisputeCommands(bot);
 
   bot.on("callback_query:data", handleCallbacks);
 

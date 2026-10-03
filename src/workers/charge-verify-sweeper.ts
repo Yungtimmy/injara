@@ -78,7 +78,12 @@ export async function runChargeVerifySweeper(): Promise<void> {
                 { orderId: order.id, publicId: order.publicId },
                 "Sweeper recovered successful charge (webhook likely missed)",
               );
-              await confirmBuyCharge(order, String(verify.data.id));
+              await confirmBuyCharge(order, {
+                flwTransactionId: String(verify.data.id),
+                paymentType: verify.data.payment_type ?? null,
+                flwRef: verify.data.flw_ref ?? null,
+                paymentMeta: verify.data,
+              });
             } else if (verify.data?.status === "successful") {
               // Money moved but the amount doesn't match the order — do not
               // fulfill; surface it for a human.

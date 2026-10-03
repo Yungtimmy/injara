@@ -30,7 +30,7 @@ vi.mock("../../src/config/env.js", () => ({
   getEnv: () => m.env,
 }));
 
-import { createPaymentLink } from "../../src/services/flutterwave.js";
+import { createPaymentLink, respondToChargeback } from "../../src/services/flutterwave.js";
 import {
   describeFlutterwaveProxy,
   flutterwavePathNeedsWhitelistedIp,
@@ -282,6 +282,7 @@ describe("Flutterwave call sites", () => {
       txRef: "injara_buy_test",
       amount: "100.00",
       redirectUrl: "https://example.test/return",
+      paymentOptions: "banktransfer, ussd",
       customer: { email: "a@example.test", name: "Ada" },
       customizations: { title: "Buy", description: "INJ" },
     });
@@ -305,6 +306,7 @@ describe("Flutterwave call sites", () => {
       txRef: "injara_buy_test",
       amount: "100.00",
       redirectUrl: "https://example.test/return",
+      paymentOptions: "banktransfer, ussd",
       customer: { email: "a@example.test", name: "Ada" },
       customizations: { title: "Buy", description: "INJ" },
     });
@@ -313,6 +315,66 @@ describe("Flutterwave call sites", () => {
     expect(url).toBe("https://api.flutterwave.com/v3/payments");
     expect(init.dispatcher.url).toBe(PRIMARY);
     expect(init.headers.Authorization).toBe("Bearer sk_test");
+  });
+
+  it("proxies a chargeback accept under the transfers scope when the call is marked required", async () => {
+    m.env.FLW_PROXY_URL = PRIMARY;
+    m.env.FLW_PROXY_SCOPE = "transfers";
+    const globalFetch = vi.spyOn(globalThis, "fetch");
+
+    await flwFetch("https://api.flutterwave.com/v3/chargebacks/55", {
+      method: "PUT",
+      proxy: "required",
+    });
+
+    expect(globalFetch).not.toHaveBeenCalled();
+    const [url, init] = m.undiciFetch.mock.calls[0] as [
+      string,
+      { method?: string; dispatcher: { url: string }; proxy?: string },
+    ];
+    expect(url).toBe("https://api.flutterwave.com/v3/chargebacks/55");
+    expect(init.method).toBe("PUT");
+    expect(init.dispatcher.url).toBe(PRIMARY);
+    expect(init.proxy).toBeUndefined();
+  });
+
+  it("leaves a chargeback list read direct under the transfers scope", async () => {
+    m.env.FLW_PROXY_URL = PRIMARY;
+    m.env.FLW_PROXY_SCOPE = "transfers";
+    const globalFetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
+
+    await flwFetch("https://api.flutterwave.com/v3/chargebacks?page=1");
+
+    expect(m.undiciFetch).not.toHaveBeenCalled();
+    expect(globalFetch).toHaveBeenCalledTimes(1);
+    const init = globalFetch.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
+    expect(init?.dispatcher).toBeUndefined();
+  });
+
+  it("sends chargeback accept and decline through the proxy and marks them required", async () => {
+    m.env.FLW_PROXY_URL = PRIMARY;
+    m.env.FLW_PROXY_SCOPE = "transfers";
+    m.undiciFetch.mockResolvedValue(
+      new Response(
+        JSON.stringify({ status: "success", data: { id: 55, status: "accepted", amount: 10 } }),
+        { status: 200 },
+      ),
+    );
+
+    await respondToChargeback("55", { action: "accept", comment: "refund" });
+
+    const [url, init] = m.undiciFetch.mock.calls[0] as [
+      string,
+      { method?: string; dispatcher: { url: string }; proxy?: string },
+    ];
+    expect(url).toBe("https://api.flutterwave.com/v3/chargebacks/55");
+    expect(init.method).toBe("PUT");
+    expect(init.dispatcher.url).toBe(PRIMARY);
+    expect(init.proxy).toBeUndefined();
+
+    const source = readFileSync("src/services/flutterwave.ts", "utf8");
+    const respond = source.slice(source.indexOf("export async function respondToChargeback"));
+    expect(respond).toContain('proxy: "required"');
   });
 
   it("keeps the proxy out of every other source file", () => {
