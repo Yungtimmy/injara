@@ -15,7 +15,7 @@ const m = vi.hoisted(() => {
     env: { REQUIRE_ADMIN_2FA: false, ADMIN_TOTP_SECRET: "" },
     prisma: {
       order: { findUnique: vi.fn(), findMany: vi.fn() },
-      payout: { findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn() },
+      payout: { findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
       outboxJob: { findFirst: vi.fn(), findMany: vi.fn() },
       user: { findUnique: vi.fn() },
       $transaction: vi.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
@@ -97,6 +97,7 @@ beforeEach(() => {
   m.getNgnBalanceKobo.mockResolvedValue(41_233_000n);
   m.notifyAdmin.mockResolvedValue(undefined);
   m.tx.payout.updateMany.mockResolvedValue({ count: 1 });
+  m.prisma.payout.updateMany.mockResolvedValue({ count: 1 });
   m.tx.auditLog.create.mockResolvedValue({ id: "audit1" });
   m.tx.outboxJob.updateMany.mockResolvedValue({ count: 1 });
   m.tx.order.updateMany.mockResolvedValue({ count: 1 });
@@ -124,6 +125,10 @@ describe("executePayoutRetry", () => {
         data: expect.objectContaining({
           flutterwaveReference: "injara_po_sell_20261003_65b1_r2",
           retryCount: { increment: 1 },
+          statusCheckAttempts: 0,
+          statusCheckGaveUpAt: null,
+          statusAbsentAlertedAt: null,
+          statusCheckedAt: NOW,
         }),
       }),
     );

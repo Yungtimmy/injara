@@ -207,7 +207,13 @@ model Payout {
   retryCount           Int          @default(0) @map("retry_count")
   /// When the worker last asked Flutterwave for this payout's transfer status.
   /// Null until that automatic check runs. A restart reads this instead of an in-memory timer.
-  statusCheckedAt      DateTime?    @map("status_checked_at")
+  statusCheckedAt       DateTime? @map("status_checked_at")
+  /// Automatic status checks already used. Stops at 6. A manual Sync or Retry sets this back to 0.
+  statusCheckAttempts   Int       @default(0) @map("status_check_attempts")
+  /// Set when automatic checks stop (cap reached, or a double payout was seen).
+  statusCheckGaveUpAt   DateTime? @map("status_check_gave_up_at")
+  /// Set the first time an automatic check finds no transfer for a stored Flutterwave id.
+  statusAbsentAlertedAt DateTime? @map("status_absent_alerted_at")
   createdAt            DateTime     @default(now()) @map("created_at")
   updatedAt            DateTime     @updatedAt @map("updated_at")
   order                Order        @relation(fields: [orderId], references: [id])

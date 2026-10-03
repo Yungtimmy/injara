@@ -45,8 +45,14 @@ vi.mock("../../src/utils/logger.js", () => ({
   childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
 }));
 
+import { InMemorySweepBudget } from "../../src/services/payout-sweep-budget.js";
 import { syncPayoutStatus } from "../../src/services/payout-retry.js";
 import { sweepStuckPayoutStatuses } from "../../src/workers/payout-status-sweeper.js";
+import {
+  PAYOUT_SWEEP_DAILY_LIMIT_DEFAULT,
+  PAYOUT_SWEEP_HOURLY_LIMIT_DEFAULT,
+  PAYOUT_SWEEP_MONTHLY_LIMIT_DEFAULT,
+} from "../../src/config/constants.js";
 import { completePayoutFromWebhook } from "../../src/workers/processors/payout-ngn.js";
 
 const NOW = new Date("2026-10-03T15:00:00.000Z");
@@ -69,7 +75,7 @@ const payout = {
   orderId: "ord1",
   status: "PENDING",
   amountKobo: 900_000n,
-  flutterwaveId: null as string | null,
+  flutterwaveId: "99" as string | null,
   flutterwaveReference: REFERENCE,
   previousReferences: [] as string[],
   retryCount: 0,
@@ -142,7 +148,14 @@ describe("payout status sync races the transfer webhook", () => {
 
   it("does the same when the worker sweep overlaps the webhook", async () => {
     await Promise.all([
-      sweepStuckPayoutStatuses(NOW),
+      sweepStuckPayoutStatuses(NOW, {
+        budget: new InMemorySweepBudget(),
+        limits: {
+          hourly: PAYOUT_SWEEP_HOURLY_LIMIT_DEFAULT,
+          daily: PAYOUT_SWEEP_DAILY_LIMIT_DEFAULT,
+          monthly: PAYOUT_SWEEP_MONTHLY_LIMIT_DEFAULT,
+        },
+      }),
       completePayoutFromWebhook(REFERENCE, "successful", "99"),
     ]);
 

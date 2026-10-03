@@ -4,6 +4,7 @@ import { PAYOUT_RETRY_PLAN_TTL_MS, PAYOUT_STUCK_AFTER_MS } from "../config/const
 import { koboToNgnString } from "../domain/money.js";
 import { getNgnBalanceKobo, lookupTransfersStrict } from "./flutterwave.js";
 import { notifyAdmin } from "./notifications.js";
+import { refreshTreasuryNgnBestEffort } from "./treasury.js";
 import { verifyTOTP } from "../utils/totp.js";
 import { childLogger } from "../utils/logger.js";
 import {
@@ -379,6 +380,10 @@ export async function executePayoutRetry(args: {
         flutterwaveReference: plan.newReference!,
         previousReferences: { push: plan.oldReference! },
         retryCount: { increment: 1 },
+        statusCheckAttempts: 0,
+        statusCheckGaveUpAt: null,
+        statusAbsentAlertedAt: null,
+        statusCheckedAt: now,
       },
     });
     if (claimed.count !== 1) {
@@ -523,6 +528,7 @@ export async function requeuePayoutJob(args: {
 export type PayoutSyncResult =
   | { kind: "missing" }
   | { kind: "unknown" }
+  | { kind: "incomplete" }
   | { kind: "double" }
   | { kind: "absent" }
   | { kind: "paid"; publicId: string; transferId: string | null }
@@ -545,20 +551,31 @@ export type PayoutSyncResult =
     };
 
 /**
- * Read Flutterwave for every reference this payout has used and apply the
- * same terminal outcome as Admin → Sync. Never creates a transfer.
- * The admin button formats the result; the worker sweep acts on it.
+ * Read Flutterwave and apply the same terminal outcome as Admin → Sync.
+ * Never creates a transfer. The admin button formats the result; the worker
+ * sweep acts on it.
+ *
+ * Admin Sync looks up every reference. The sweep may pass `onlyReferences`
+ * for a payout that has never been retried. If the fresh payout has a
+ * reference that was not looked up, this returns `incomplete` and does not
+ * complete or fail the order.
  */
-export async function syncPayoutWithFlutterwave(publicId: string): Promise<PayoutSyncResult> {
+export async function syncPayoutWithFlutterwave(
+  publicId: string,
+  options?: { onlyReferences?: string[] },
+): Promise<PayoutSyncResult> {
   const { order, payout } = await loadOrder(publicId);
   if (!payout) return { kind: "missing" };
 
-  const refs = referencesEverSent(payout);
+  const required = referencesEverSent(payout);
+  const planned = options?.onlyReferences?.length ? options.onlyReferences : required;
+  const missing = required.filter((reference) => !planned.includes(reference));
   const raw: Array<{ reference: string; lookup: Awaited<ReturnType<typeof lookupTransfersStrict>> }> = [];
-  for (const ref of refs) {
+  for (const ref of planned) {
     raw.push({ reference: ref, lookup: await lookupTransfersStrict(ref) });
   }
-  const decision = interpretTransferLookups(raw, refs);
+  if (missing.length > 0) return { kind: "incomplete" };
+  const decision = interpretTransferLookups(raw, required);
   if (decision.action === "unknown") return { kind: "unknown" };
   if (decision.action === "double") {
     await notifyAdmin(
@@ -575,6 +592,12 @@ export async function syncPayoutWithFlutterwave(publicId: string): Promise<Payou
 
   if (terminal === "successful") {
     await completePayoutFromWebhook(reference, terminal, transferId);
+    // Balance reads go direct when FLW_PROXY_SCOPE is transfers (the default):
+    // /balances is not an allow-listed path. This replaces the local subtraction
+    // with Flutterwave's figure. A failure here does not undo the completion.
+    await refreshTreasuryNgnBestEffort().catch((err) => {
+      log.warn({ err, publicId: order.publicId }, "Post-payout NGN balance refresh failed");
+    });
     return { kind: "paid", publicId: order.publicId, transferId };
   }
 
@@ -607,10 +630,37 @@ export async function syncPayoutWithFlutterwave(publicId: string): Promise<Payou
   };
 }
 
+async function resetAutomaticStatusChecks(publicId: string): Promise<void> {
+  const order = await prisma.order.findUnique({
+    where: { publicId },
+    select: { id: true },
+  });
+  if (!order) return;
+  await prisma.payout.updateMany({
+    where: { orderId: order.id },
+    data: {
+      statusCheckAttempts: 0,
+      statusCheckGaveUpAt: null,
+      statusAbsentAlertedAt: null,
+      statusCheckedAt: new Date(),
+    },
+  });
+}
+
 export async function syncPayoutStatus(publicId: string): Promise<string> {
-  const result = await syncPayoutWithFlutterwave(publicId);
+  try {
+    const result = await syncPayoutWithFlutterwave(publicId);
+    return formatPayoutSync(result);
+  } finally {
+    await resetAutomaticStatusChecks(publicId).catch((err) => {
+      log.warn({ err, publicId }, "Could not reset automatic payout checks");
+    });
+  }
+}
+
+function formatPayoutSync(result: PayoutSyncResult): string {
   if (result.kind === "missing") throw new PayoutActionError("No payout to sync.");
-  if (result.kind === "unknown") {
+  if (result.kind === "unknown" || result.kind === "incomplete") {
     throw new PayoutActionError("Couldn't confirm with Flutterwave, try later.");
   }
   if (result.kind === "double") {

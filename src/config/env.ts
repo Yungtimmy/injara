@@ -1,4 +1,10 @@
 import { z } from "zod";
+import {
+  effectiveSweepLimit,
+  PAYOUT_SWEEP_DAILY_LIMIT_DEFAULT,
+  PAYOUT_SWEEP_HOURLY_LIMIT_DEFAULT,
+  PAYOUT_SWEEP_MONTHLY_LIMIT_DEFAULT,
+} from "./constants.js";
 
 function blankToUndefined(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
@@ -39,6 +45,19 @@ function intEnv(defaultValue: number) {
     const raw = String(value).trim();
     return raw === "" ? defaultValue : raw;
   }, z.coerce.number().int());
+}
+
+/**
+ * Sweep Fixie cap. Blank, non-numeric, zero, negative, and absurdly large
+ * values fall back to the default. They never mean "no limit".
+ */
+function sweepLimitEnv(defaultValue: number) {
+  return z.preprocess((value) => {
+    if (value === undefined || value === null) return defaultValue;
+    const raw = String(value).trim();
+    if (!/^\d+$/.test(raw)) return defaultValue;
+    return effectiveSweepLimit(Number(raw), defaultValue);
+  }, z.number().int());
 }
 
 const envSchema = z.object({
@@ -134,6 +153,12 @@ const envSchema = z.object({
   // INTERVAL 0 disables the poll. The expiry sweeper still verifies once.
   CHARGE_VERIFY_FIRST_SEC: intEnv(120),
   CHARGE_VERIFY_INTERVAL_SEC: intEnv(600),
+  // Automatic stuck-payout sweep. Counts Flutterwave transfer lookups only.
+  // Blank, non-numeric, zero, negative, or a value above 500 uses the default.
+  // 0 does not disable the cap and does not mean unlimited.
+  PAYOUT_SWEEP_HOURLY_LIMIT: sweepLimitEnv(PAYOUT_SWEEP_HOURLY_LIMIT_DEFAULT),
+  PAYOUT_SWEEP_DAILY_LIMIT: sweepLimitEnv(PAYOUT_SWEEP_DAILY_LIMIT_DEFAULT),
+  PAYOUT_SWEEP_MONTHLY_LIMIT: sweepLimitEnv(PAYOUT_SWEEP_MONTHLY_LIMIT_DEFAULT),
 
   // Alert (Telegram admin) when the sellable NGN pool (FLW balance minus
   // reservations) drops below this many kobo. SELL payouts drain the pool;

@@ -27,17 +27,39 @@ export const PAYOUT_STUCK_AFTER_MS = 15 * 60 * 1000;
 export const PAYOUT_STUCK_COOLDOWN_MS = 30 * 60 * 1000;
 
 /**
- * Automatic Flutterwave status check for a payout that is still sending.
+ * Automatic Flutterwave status check for a sell payout that is still sending.
  * Independent of the stuck-payout alert timers above.
  *
- * A sweep runs every 5 minutes and checks at most 2 payouts. Each check
- * looks up at most PAYOUT_RETRY_SUFFIX_CAP references (the original transfer
- * plus `_r2`…`_r5`). Ceiling: (60/5) * 2 * 5 = 120 Fixie requests per hour.
+ * The sweep waits 15 minutes, then checks at most every 30 minutes, and stops
+ * after PAYOUT_STATUS_SYNC_MAX_ATTEMPTS unresolved checks. How many lookups
+ * it may make is PAYOUT_SWEEP_*_LIMIT (defaults below). A value outside 1..500
+ * is ignored so a blank, zero, or huge setting cannot mean unlimited.
  */
 export const PAYOUT_STATUS_SYNC_AFTER_MS = 15 * 60 * 1000;
 export const PAYOUT_STATUS_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+export const PAYOUT_STATUS_SYNC_MAX_ATTEMPTS = 6;
 export const PAYOUT_STATUS_SYNC_BATCH = 2;
 export const PAYOUT_STATUS_SYNC_TICK_MS = 5 * 60 * 1000;
+/** The sweep lock must outlive one pass so a second worker cannot overlap it. */
+export const PAYOUT_STATUS_SWEEP_LOCK_TTL_MS = 5 * 60 * 1000;
+
+export const PAYOUT_SWEEP_HOURLY_LIMIT_DEFAULT = 6;
+export const PAYOUT_SWEEP_DAILY_LIMIT_DEFAULT = 24;
+export const PAYOUT_SWEEP_MONTHLY_LIMIT_DEFAULT = 50;
+/**
+ * Fixie's free plan is 500 requests a month. Anything above this is treated
+ * as a typo and replaced with the default for that window.
+ */
+export const PAYOUT_SWEEP_LIMIT_CEILING = 500;
+
+/** Keep a configured sweep limit, or the default when the value cannot be a cap. */
+export function effectiveSweepLimit(value: unknown, fallback: number): number {
+  const parsed = typeof value === "number" ? value : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > PAYOUT_SWEEP_LIMIT_CEILING) {
+    return fallback;
+  }
+  return parsed;
+}
 
 /** An admin retry plan expires if it isn't confirmed within this window. */
 export const PAYOUT_RETRY_PLAN_TTL_MS = 5 * 60 * 1000;
