@@ -44,9 +44,26 @@ export async function sellConversation(
     ? ` (min payout NGN ${minPayoutNgn.toLocaleString()})`
     : "";
 
+  let holdLine = "";
+  try {
+    const { cardHoldForUser } = await import("../../services/card-hold.js");
+    const { formatAvailableLine } = await import("../../domain/chargeback.js");
+    const hold = await conversation.external(() => cardHoldForUser(user.id));
+    if (hold.heldBase > 0n) {
+      holdLine = formatAvailableLine({
+        balanceBase: userInjBalanceBase,
+        heldBase: hold.heldBase,
+        unlocksAt: hold.unlocksAt,
+      });
+    }
+  } catch {
+    log.warn({ userId: user.id }, "Card hold lookup failed");
+  }
+
   await ctx.reply(
     [
       `<b>BALANCE: ${injBaseToHuman(userInjBalanceBase)} INJ</b>`,
+      ...(holdLine ? [holdLine] : []),
       "",
       `Enter the amount of INJ you want to sell (e.g., 2):${minInjHint}`,
     ].join("\n"),

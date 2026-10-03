@@ -305,6 +305,7 @@ describe("Flutterwave call sites", () => {
       txRef: "injara_buy_test",
       amount: "100.00",
       redirectUrl: "https://example.test/return",
+      paymentOptions: "banktransfer, ussd",
       customer: { email: "a@example.test", name: "Ada" },
       customizations: { title: "Buy", description: "INJ" },
     });

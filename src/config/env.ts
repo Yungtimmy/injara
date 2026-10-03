@@ -113,6 +113,32 @@ const envSchema = z.object({
   DAILY_USER_NGN_KOBO: z.coerce.number().int().default(10_000_000),
   MAX_PAYABLE_KOBO: z.coerce.number().int().default(10_000_000),
   LIFETIME_USER_NGN_KOBO: z.coerce.number().int().default(50_000_000),
+
+  // D1: card is off for new users. This master switch turns card off for
+  // everyone (unlocked flags stay on the user). Checkout lists below only
+  // apply when the Flutterwave dashboard "Enable Dashboard Payment Options"
+  // setting is OFF.
+  CARD_PAYMENTS_ENABLED: z.string().default("true").transform((v) => v === "true"),
+  FLW_PAYMENT_OPTIONS_DEFAULT: z.string().default("banktransfer, ussd"),
+  FLW_PAYMENT_OPTIONS_CARD: z.string().default("card, banktransfer, ussd"),
+  // How often the worker asks Flutterwave for chargebacks. Live only.
+  CHARGEBACK_POLL_SEC: z.coerce.number().int().default(900),
+  // Suggested unlock criteria (admin still decides). Volume is kobo.
+  CARD_TRUST_MIN_ORDERS: z.coerce.number().int().default(3),
+  CARD_TRUST_MIN_VOLUME_KOBO: z.coerce.number().int().default(3_000_000),
+  CARD_TRUST_MIN_AGE_DAYS: z.coerce.number().int().default(14),
+  CARD_TRUST_MIN_SINCE_FIRST_DAYS: z.coerce.number().int().default(7),
+  // Card-funded INJ hold. 0 turns that window off. The shorter window
+  // starts after CARD_HOLD_TRUSTED_AFTER_DAYS or more than
+  // CARD_HOLD_TRUSTED_AFTER_ORDERS completed card buys.
+  CARD_HOLD_HOURS: z.coerce.number().int().default(72),
+  CARD_HOLD_HOURS_TRUSTED: z.coerce.number().int().default(24),
+  CARD_HOLD_TRUSTED_AFTER_DAYS: z.coerce.number().int().default(30),
+  CARD_HOLD_TRUSTED_AFTER_ORDERS: z.coerce.number().int().default(5),
+  // Lower card cap for the first NEW_CARD_USER_WINDOW_DAYS after unlock.
+  NEW_CARD_USER_DAILY_KOBO: z.coerce.number().int().default(2_000_000),
+  NEW_CARD_USER_DAILY_COUNT: z.coerce.number().int().default(3),
+  NEW_CARD_USER_WINDOW_DAYS: z.coerce.number().int().default(30),
   // Optional ops override for the NGN inventory pool. An EMPTY value in .env
   // must be treated as unset — z.coerce would otherwise turn "" into 0 and
   // silently pin the sellable NGN pool to zero. Blank-ish or non-numeric

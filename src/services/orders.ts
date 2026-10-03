@@ -116,6 +116,10 @@ const FRIENDLY_ORDER_ERRORS: Record<string, string> = {
   BELOW_MIN_PAYOUT: `That sell is below the minimum payout. Please enter a larger INJ amount.`,
   ABOVE_MAX: `Maximum order is ${MAX_INJ} INJ.`,
   DAILY_LIMIT: "You've reached your daily NGN limit.",
+  LIFETIME_LIMIT: "You've reached your lifetime NGN limit.",
+  FROZEN:
+    "Your account is paused because of a payment dispute. Contact support: t.me/tebasv2",
+  CARD_HOLD: "Some of your INJ is still on hold from a card purchase.",
   BUY_DISABLED: "Buying is temporarily disabled. Please check back soon.",
   SELL_DISABLED: "Selling is temporarily disabled. Please check back soon.",
   QUOTE_EXPIRED: "That quote expired. Please start a new order.",
@@ -140,6 +144,10 @@ const ORDER_ERROR_MESSAGES: Array<{ match: string; code: keyof typeof FRIENDLY_O
   { match: "Minimum sell payout is", code: "BELOW_MIN_PAYOUT" },
   { match: "Maximum order is", code: "ABOVE_MAX" },
   { match: "Daily NGN limit exceeded", code: "DAILY_LIMIT" },
+  { match: "Lifetime NGN limit exceeded", code: "LIFETIME_LIMIT" },
+  { match: "paused because of a payment dispute", code: "FROZEN" },
+  { match: "still on hold", code: "CARD_HOLD" },
+  { match: "card hold", code: "CARD_HOLD" },
   { match: "Buy is currently disabled", code: "BUY_DISABLED" },
   { match: "Sell is currently disabled", code: "SELL_DISABLED" },
   { match: "Quote has expired", code: "QUOTE_EXPIRED" },
@@ -174,6 +182,9 @@ export function friendlyOrderError(err: unknown): string {
   // OrderError class identity is lost, so we can't rely on instanceof.
   // Match on the machine-readable code first, then on known messages.
   const code = (err as { code?: string } | null)?.code;
+  if (code === "FROZEN") {
+    return (err as Error).message;
+  }
   if (code && FRIENDLY_ORDER_ERRORS[code]) {
     return FRIENDLY_ORDER_ERRORS[code]!;
   }
@@ -185,6 +196,7 @@ export function friendlyOrderError(err: unknown): string {
   const msg = (err as Error | null)?.message ?? "";
   for (const { match, code: mappedCode } of ORDER_ERROR_MESSAGES) {
     if (msg.includes(match)) {
+      if (mappedCode === "FROZEN" || mappedCode === "CARD_HOLD") return msg;
       return FRIENDLY_ORDER_ERRORS[mappedCode]!;
     }
   }
@@ -341,6 +353,8 @@ export interface OrderView {
   paymentLink?: string;
   depositMemo?: string;
   treasuryAddress?: string;
+  /** BUY only. False means the checkout will not offer card. */
+  cardOffered?: boolean;
 }
 
 export async function createBuyQuote(
@@ -384,6 +398,10 @@ export async function createBuyQuote(
   }
 
   const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
+  const { freezeBlock } = await import("./risk.js");
+  const frozenMessage = await freezeBlock(userId);
+  if (frozenMessage) throw new OrderError(frozenMessage, "FROZEN");
+
   const today = new Date();
   today.setUTCHours(0, 0, 0, 0);
 
@@ -401,6 +419,22 @@ export async function createBuyQuote(
   if (dailySum > BigInt(env.DAILY_USER_NGN_KOBO)) {
     throw new OrderError("Daily NGN limit exceeded", "DAILY_LIMIT");
   }
+
+  const lifetimeTotal = await prisma.order.aggregate({
+    where: {
+      userId,
+      orderType: "BUY",
+      status: { notIn: ["CANCELLED", "EXPIRED"] },
+    },
+    _sum: { ngnAmountKobo: true },
+  });
+  const lifetimeSum = (lifetimeTotal._sum.ngnAmountKobo ?? 0n) + payable;
+  if (lifetimeSum > BigInt(env.LIFETIME_USER_NGN_KOBO)) {
+    throw new OrderError("Lifetime NGN limit exceeded", "LIFETIME_LIMIT");
+  }
+
+  const { resolveCardOffer } = await import("./card-access.js");
+  const cardOffer = await resolveCardOffer(user, payable);
 
   const publicId = generatePublicId("BUY");
   const quoteExpiresAt = new Date(Date.now() + env.QUOTE_TTL_SEC * 1000);
@@ -464,6 +498,7 @@ export async function createBuyQuote(
     feeKobo: fee.toString(),
     payableKobo: payable.toString(),
     quoteExpiresAt,
+    cardOffered: cardOffer.cardAllowed,
   };
 }
 
@@ -485,6 +520,12 @@ export async function acceptBuyQuote(orderId: string): Promise<{
   if (new Date() > order.quoteExpiresAt) {
     throw new OrderError("Quote has expired", "QUOTE_EXPIRED");
   }
+
+  const { resolveCardOffer } = await import("./card-access.js");
+  const { freezeBlock } = await import("./risk.js");
+  const frozenMessage = await freezeBlock(order.userId);
+  if (frozenMessage) throw new OrderError(frozenMessage, "FROZEN");
+  const cardOffer = await resolveCardOffer(order.user, order.ngnAmountKobo);
 
   const paymentReference = generatePaymentReference(order.publicId);
   const injAmountBase = order.injAmountBase;
@@ -521,6 +562,7 @@ export async function acceptBuyQuote(orderId: string): Promise<{
         paymentReference,
         paymentWindowEndsAt,
         awaitingPaymentAt: new Date(),
+        cardAllowed: cardOffer.cardAllowed,
       },
     });
     if (claimed.count === 0) {
@@ -563,8 +605,11 @@ export async function acceptBuyQuote(orderId: string): Promise<{
       txRef: paymentReference,
       amount: amountStr,
       redirectUrl: `${env.PUBLIC_BASE_URL}/payments/callback`,
+      paymentOptions: cardOffer.paymentOptions,
       customer: {
-        email: order.user.email ?? "user@injara.app",
+        email: cardOffer.cardAllowed
+          ? order.user.email!
+          : (order.user.email ?? "user@injara.app"),
         name: order.user.firstName ?? order.user.username ?? "User",
       },
       customizations: {
@@ -638,6 +683,7 @@ async function compensateFailedBuyLink(order: {
         paymentReference: null,
         paymentWindowEndsAt: null,
         awaitingPaymentAt: null,
+        cardAllowed: false,
       },
     });
 
@@ -768,6 +814,37 @@ export async function createSellQuote(
   }
 
   const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
+  const { freezeBlock } = await import("./risk.js");
+  const frozenMessage = await freezeBlock(userId);
+  if (frozenMessage) throw new OrderError(frozenMessage, "FROZEN");
+
+  const { cardHoldForUser } = await import("./card-hold.js");
+  const hold = await cardHoldForUser(userId);
+  if (hold.heldBase > 0n && user.injAddress) {
+    const { getBankBalance } = await import("./injective.js");
+    const { formatAvailableLine } = await import("../domain/chargeback.js");
+    let balanceBase = "0";
+    try {
+      balanceBase = await getBankBalance(user.injAddress);
+    } catch {
+      throw new OrderError(
+        "Could not check the card hold on your INJ. Try again shortly.",
+        "CARD_HOLD",
+      );
+    }
+    const available = BigInt(balanceBase) > hold.heldBase ? BigInt(balanceBase) - hold.heldBase : 0n;
+    if (available < BigInt(injAmountBase)) {
+      throw new OrderError(
+        `That sell uses INJ that is still on hold. ${formatAvailableLine({
+          balanceBase,
+          heldBase: hold.heldBase,
+          unlocksAt: hold.unlocksAt,
+        })}`,
+        "CARD_HOLD",
+      );
+    }
+  }
+
   const publicId = generatePublicId("SELL");
   const depositMemo = generateDepositMemo(publicId);
   const quoteExpiresAt = new Date(Date.now() + env.QUOTE_TTL_SEC * 1000);

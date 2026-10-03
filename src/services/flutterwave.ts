@@ -50,13 +50,18 @@ export async function createPaymentLink(args: {
   customizations: { title: string; description: string };
   meta?: Record<string, unknown>;
   sessionDuration?: number;
+  /**
+   * Comma + space separated Flutterwave list. Required so a caller cannot
+   * silently fall back to offering card.
+   */
+  paymentOptions: string;
 }): Promise<FlwPaymentLink> {
   const payload = {
     tx_ref: args.txRef,
     amount: args.amount,
     currency: args.currency ?? "NGN",
     redirect_url: args.redirectUrl,
-    payment_options: "card,banktransfer,ussd,account",
+    payment_options: args.paymentOptions,
     customer: {
       ...args.customer,
       name: sanitizeCustomerName(args.customer.name),
@@ -100,7 +105,19 @@ export interface FlwVerifyResponse {
     amount: string;
     charged_amount: string;
     tx_ref: string;
+    flw_ref?: string;
+    payment_type?: string;
     customer: { email: string };
+    card?: {
+      first_6digits?: string;
+      last_4digits?: string;
+      expiry?: string;
+      type?: string;
+      issuer?: string;
+    };
+    ip?: string;
+    device_fingerprint?: string;
+    processor_response?: string;
   };
 }
 
@@ -462,6 +479,97 @@ export async function refundCharge(flwTransactionId: number): Promise<void> {
   if (data.status !== "success") {
     throw new Error(`FLW refund failed: ${JSON.stringify(data)}`);
   }
+}
+
+export interface FlwChargeback {
+  id: number | string;
+  amount: number | string;
+  flw_ref?: string;
+  status: string;
+  stage?: string;
+  comment?: string;
+  due_date?: string;
+  type?: string;
+  created_at?: string;
+  transaction_id?: number | string;
+  tx_ref?: string;
+  meta?: unknown;
+  account_id?: number;
+}
+
+export async function listChargebacks(
+  query: Record<string, string>,
+): Promise<{ data: FlwChargeback[]; totalPages: number }> {
+  const qs = new URLSearchParams(query).toString();
+  const response = await flwFetch(`${FLW_BASE}/chargebacks?${qs}`, {
+    headers: headers(),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const text = await response.text();
+  let body: {
+    status?: string;
+    message?: string;
+    data?: FlwChargeback[];
+    meta?: { page_info?: { total_pages?: number } };
+  };
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new Error(`FLW chargebacks: non-JSON ${response.status}`);
+  }
+  if (!response.ok || body.status !== "success") {
+    throw new Error(body.message || `FLW chargebacks failed: ${response.status}`);
+  }
+  const totalPages = body.meta?.page_info?.total_pages ?? 1;
+  return { data: body.data ?? [], totalPages };
+}
+
+/**
+ * Re-fetch one chargeback. The list endpoint is the documented way to read
+ * `tx_ref` and `transaction_id`, which the webhook does not include.
+ */
+export async function fetchChargeback(hint: {
+  id?: string;
+  flwRef?: string;
+}): Promise<FlwChargeback> {
+  if (hint.flwRef) {
+    const page = await listChargebacks({ flw_ref: hint.flwRef });
+    const hit =
+      page.data.find((row) => row.flw_ref === hint.flwRef) ?? page.data[0];
+    if (hit) return hit;
+  }
+  if (hint.id) {
+    const page = await listChargebacks({ id: hint.id });
+    const hit =
+      page.data.find((row) => String(row.id) === hint.id) ?? page.data[0];
+    if (hit) return hit;
+  }
+  throw new Error(
+    `FLW chargeback not found (id=${hint.id ?? "-"} flw_ref=${hint.flwRef ?? "-"})`,
+  );
+}
+
+export async function respondToChargeback(
+  flwId: string,
+  body: { action: "accept" | "decline"; comment: string; prooflink?: string },
+): Promise<FlwChargeback> {
+  const response = await flwFetch(`${FLW_BASE}/chargebacks/${encodeURIComponent(flwId)}`, {
+    method: "PUT",
+    headers: headers(),
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await response.text();
+  let data: { status?: string; message?: string; data?: FlwChargeback };
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`FLW chargeback response: non-JSON ${response.status}`);
+  }
+  if (!response.ok || data.status !== "success" || !data.data) {
+    throw new Error(data.message || `FLW chargeback ${body.action} failed: ${response.status}`);
+  }
+  return data.data;
 }
 
 export async function disablePaymentLink(link: string): Promise<void> {

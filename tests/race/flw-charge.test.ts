@@ -16,8 +16,13 @@ const m = vi.hoisted(() => {
     webhookEvent: { update: webhookUpdate },
   };
 
+  const webhookFindFirst = vi.fn();
   const prisma = {
-    webhookEvent: { findUniqueOrThrow: webhookFindUniqueOrThrow, update: webhookUpdate },
+    webhookEvent: {
+      findUniqueOrThrow: webhookFindUniqueOrThrow,
+      update: webhookUpdate,
+      findFirst: webhookFindFirst,
+    },
     order: { findFirst: orderFindFirst, update: orderUpdate },
     $transaction: vi.fn(async (cb: (t: unknown) => unknown) => cb(tx)),
   };
@@ -31,6 +36,7 @@ const m = vi.hoisted(() => {
     txOrderUpdateMany,
     outboxCreate,
     verifyByReference,
+    webhookFindFirst,
     prisma,
   };
 });
@@ -78,6 +84,7 @@ const makeVerify = (overrides: Record<string, unknown> = {}) => ({
     tx_ref: TX_REF,
     amount: "12928.68",
     charged_amount: "12928.68",
+    payment_type: "bank_transfer",
     ...overrides,
   },
 });
@@ -143,6 +150,34 @@ describe("processFlwCharge routing", () => {
 
     await processFlwCharge({ webhookEventId: "wh_1" });
 
+    expect(m.outboxCreate).not.toHaveBeenCalled();
+  });
+
+  it("holds a card charge on an order that was not allowed to take card", async () => {
+    m.webhookFindUniqueOrThrow.mockResolvedValue(makeWebhookEvent());
+    m.orderFindFirst.mockResolvedValue(makeOrder({ cardAllowed: false }));
+    m.verifyByReference.mockResolvedValue(makeVerify({ payment_type: "card" }));
+    m.txOrderUpdateMany.mockResolvedValue({ count: 1 });
+
+    await processFlwCharge({ webhookEventId: "wh_1" });
+
+    expect(m.txOrderUpdateMany.mock.calls[0]![0].data.status).toBe("MANUAL_REVIEW");
+    expect(m.txOrderUpdateMany.mock.calls[0]![0].data.failureReason).toBe(
+      "card payment on non-card order",
+    );
+    expect(m.outboxCreate).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when neither verify nor the webhook names the payment method", async () => {
+    m.webhookFindUniqueOrThrow.mockResolvedValue(makeWebhookEvent());
+    m.orderFindFirst.mockResolvedValue(makeOrder({ cardAllowed: false }));
+    m.verifyByReference.mockResolvedValue(makeVerify({ payment_type: undefined }));
+    m.webhookFindFirst.mockResolvedValue(null);
+    m.txOrderUpdateMany.mockResolvedValue({ count: 1 });
+
+    await processFlwCharge({ webhookEventId: "wh_1" });
+
+    expect(m.txOrderUpdateMany.mock.calls[0]![0].data.failureReason).toBe("payment_type missing");
     expect(m.outboxCreate).not.toHaveBeenCalled();
   });
 

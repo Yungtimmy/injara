@@ -196,3 +196,21 @@ export async function notifyAdmin(message: string, options?: AdminAlertOptions):
     await sendMessage(id, text, options);
   }
 }
+
+export async function notifyUserText(telegramId: string, text: string): Promise<void> {
+  await sendMessage(telegramId, text);
+}
+
+/** Chargeback pages keep their own wording. They do not go through notifyAdmin. */
+export async function notifyChargebackAdmin(
+  message: string,
+  options?: { replyMarkup?: unknown },
+): Promise<void> {
+  const env = process.env.ADMIN_ALERT_CHAT_ID;
+  if (!env) return;
+  await sendMessage(
+    env,
+    message,
+    options?.replyMarkup ? { reply_markup: options.replyMarkup } : undefined,
+  );
+}

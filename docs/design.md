@@ -770,7 +770,7 @@ function outboxKind(payload: FlwWebhook): string | null {
 
 `process-flw-transfer` is the symmetric path keyed on `payouts.flutterwave_reference` / `data.reference`, never on a new payout insert.
 
-`process-flw-chargeback`: insert `chargeback_events`, page admin, set order `MANUAL_REVIEW` if a matching `tx_ref` exists. **Do not** auto-claw INJ.
+`process-flw-chargeback`: upsert `chargeback_events`, freeze the user (buy, sell, and withdraw), page admin, and book the Flutterwave lien. A `COMPLETED` buy stays `COMPLETED` — the dispute lives on the chargeback, not the order. Pre-send buys (`PAYMENT_CONFIRMED` / `SEND_FAILED`) move to `MANUAL_REVIEW` so INJ is not sent. **Do not** auto-claw INJ.
 
 ---
 

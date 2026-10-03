@@ -93,7 +93,18 @@ export async function processFlwCharge(job: any): Promise<void> {
 
   // Shared idempotent confirmation: CAS on order status guards double
   // processing if the sweeper confirmed the charge concurrently.
-  await confirmBuyCharge(order, String(verifyResult.data.id));
+  const verifyData = verifyResult.data as {
+    id: number;
+    payment_type?: string;
+    flw_ref?: string;
+  };
+  await confirmBuyCharge(order, {
+    flwTransactionId: String(verifyData.id),
+    paymentType: verifyData.payment_type ?? null,
+    flwRef: verifyData.flw_ref ?? payload.data?.flw_ref ?? null,
+    paymentMeta: verifyResult.data,
+    webhookData: payload.data,
+  });
 
   await prisma.webhookEvent.update({
     where: { id: webhookEvent.id },

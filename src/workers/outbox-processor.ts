@@ -1,6 +1,7 @@
 import { prisma } from "../db/prisma.js";
 import { childLogger } from "../utils/logger.js";
 import { processFlwCharge } from "./processors/flw-charge.js";
+import { processFlwChargeback } from "./processors/flw-chargeback.js";
 import { processSendInj } from "./processors/send-inj.js";
 import { processPayoutNgn } from "./processors/payout-ngn.js";
 import {
@@ -26,8 +27,10 @@ const HANDLERS: Record<string, (job: any) => Promise<void>> = {
     });
   },
   "process-flw-transfer": processFlwTransfer,
-  "process-flw-chargeback": async (job) => {
-    log.info({ jobId: job.id }, "Processing FLW chargeback");
+  "process-flw-chargeback": processFlwChargeback,
+  "notify-chargeback": async (job) => {
+    const { dispatchChargebackNotification } = await import("../services/chargebacks.js");
+    await dispatchChargebackNotification(job.payload);
   },
   "ignore-flw-unknown": async (job) => {
     log.info({ jobId: job.id }, "Ignoring unknown FLW webhook event");

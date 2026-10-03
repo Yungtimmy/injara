@@ -30,6 +30,18 @@ export async function processSendInj(job: any): Promise<void> {
     return;
   }
 
+  const { orderHasOpenChargeback } = await import("../../services/chargebacks.js");
+  if (await orderHasOpenChargeback(orderId)) {
+    log.warn({ orderId, publicId: order.publicId }, "Open chargeback; refusing send");
+    if (order.status === "PAYMENT_CONFIRMED" || order.status === "SEND_FAILED") {
+      await prisma.order.updateMany({
+        where: { id: orderId, status: { in: ["PAYMENT_CONFIRMED", "SEND_FAILED"] } },
+        data: { status: "MANUAL_REVIEW", failureReason: "open chargeback" },
+      });
+    }
+    return;
+  }
+
   // Guard against unbounded retries for genuinely broken sends.
   if (order.sendAttempts >= 10) {
     log.error({ orderId, attempts: order.sendAttempts }, "Send attempts exhausted - MANUAL_REVIEW");
