@@ -92,10 +92,11 @@ describe("completePayout saved NGN balance", () => {
 
     await completePayoutFromWebhook("injara_po_sell_1", "SUCCESSFUL", "99");
 
+    expect(FLW_PAYOUT_FEE_KOBO).toBe(1075n);
     expect(m.txTreasuryUpdate).toHaveBeenCalledTimes(1);
     expect(m.txTreasuryUpdate.mock.calls[0]![0].data).toEqual({
       reservedNgnKobo: 0n,
-      flwAvailableNgnKobo: 500_000n - reserved,
+      flwAvailableNgnKobo: 500_000n - PAYOUT_KOBO - 1075n,
     });
   });
 
@@ -144,7 +145,7 @@ describe("completePayout saved NGN balance", () => {
     expect(m.txTreasuryUpdate).toHaveBeenCalledTimes(1);
     expect(m.txTreasuryUpdate.mock.calls[0]![0].data).toEqual({
       reservedNgnKobo: 0n,
-      flwAvailableNgnKobo: 500_000n - reserved,
+      flwAvailableNgnKobo: 500_000n - PAYOUT_KOBO - 1075n,
     });
 
     m.txPayoutUpdateMany.mockResolvedValue({ count: 0 });
