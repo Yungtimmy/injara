@@ -9,7 +9,7 @@ import { paymentsCallback } from "./http/routes/payments-callback.js";
 import { telegramRoute } from "./http/routes/telegram.js";
 import { createBot } from "./bot/bot.js";
 import { runTelegramPolling } from "./bot/polling.js";
-import { setBot } from "./services/notifications.js";
+import { notifyAdmin, setBot, warnIfAdminAlertsUnrouted } from "./services/notifications.js";
 import { flushLogAndExit, installProcessErrorHandlers } from "./utils/process-errors.js";
 import { logFlutterwaveProxy } from "./services/flw-proxy.js";
 import { runOutboxProcessor } from "./workers/outbox-processor.js";
@@ -26,6 +26,7 @@ async function main() {
   const env = getEnv();
 
   log.info({ role: env.PROCESS_ROLE }, "Starting Injara");
+  warnIfAdminAlertsUnrouted(log);
   logFlutterwaveProxy(log, env);
 
   await connectRedis();
@@ -45,6 +46,9 @@ async function startApp(env: ReturnType<typeof getEnv>) {
 
   const bot = createBot() as any;
   setBot(bot);
+  await notifyAdmin("✅ injara started, alerts OK").catch((err: unknown) => {
+    log.warn({ err }, "Startup alert failed");
+  });
 
   // Middleware failures must be logged and swallowed. grammY's default
   // handler prints to console, stops polling, and rethrows — which kills
@@ -122,6 +126,9 @@ async function startWorker(env: ReturnType<typeof getEnv>) {
   // only the app process polls. Without this, every notify* call is a no-op.
   const notifierBot = new Bot(env.TELEGRAM_BOT_TOKEN);
   setBot(notifierBot);
+  await notifyAdmin("✅ injaraworker started, alerts OK").catch((err: unknown) => {
+    log.warn({ err }, "Startup alert failed");
+  });
 
   const processors: Array<[string, () => Promise<void>]> = [
     ["outbox-processor", runOutboxProcessor],

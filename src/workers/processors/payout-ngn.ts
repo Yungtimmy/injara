@@ -1,10 +1,13 @@
 import { prisma } from "../../db/prisma.js";
-import { initiateTransfer, getTransferByReference } from "../../services/flutterwave.js";
+import { initiateTransfer, lookupTransfersStrict } from "../../services/flutterwave.js";
 import { refreshTreasuryNgnBestEffort } from "../../services/treasury.js";
 import { decryptAccountNumber } from "../../services/banking.js";
 import { koboToNgnString, savedNgnBalanceAfterPayout, sellPayoutFromOrder } from "../../domain/money.js";
 import { FLW_PAYOUT_FEE_KOBO } from "../../config/constants.js";
 import { postTx } from "../../services/ledger.js";
+import { notifyAdmin } from "../../services/notifications.js";
+import { referencesEverSent } from "../../services/payout-retry-rules.js";
+import { interpretTransferLookups, transferTerminalStatus } from "../../services/payout-lookup.js";
 import { childLogger } from "../../utils/logger.js";
 
 const log = childLogger({ processor: "payout-ngn" });
@@ -72,32 +75,82 @@ export async function processPayoutNgn(job: any): Promise<void> {
     data: { status: "PAYOUT_PROCESSING" },
   });
 
-  try {
-    const existingTransfer = await getTransferByReference(payout.flutterwaveReference);
-    if (existingTransfer) {
-      // FLW returns lowercase statuses ("successful"/"failed") over REST while
-      // the transfer.created webhook uses uppercase — compare case-insensitively
-      // or a completed transfer is never recognized and the payout stays
-      // PENDING forever (even though the user's money already left FLW).
-      const tStatus = existingTransfer.status?.toLowerCase();
-      if (tStatus === "successful") {
-        await completePayout(order, payout.id);
-        return;
-      }
-      if (tStatus === "failed") {
+  const refs = referencesEverSent(payout);
+  const lookups: Array<{ reference: string; lookup: Awaited<ReturnType<typeof lookupTransfersStrict>> }> = [];
+  for (const reference of refs) {
+    lookups.push({ reference, lookup: await lookupTransfersStrict(reference) });
+  }
+  const decision = interpretTransferLookups(lookups, refs);
+
+  if (decision.action === "unknown") {
+    // A failed lookup is not "nothing found". Sending now could pay twice
+    // once an admin retry has moved us onto a fresh reference.
+    throw new Error(
+      `Couldn't confirm with Flutterwave whether ${decision.reference} was already sent (${decision.reason}). Not sending.`,
+    );
+  }
+
+  if (decision.action === "double") {
+    const summary = decision.found
+      .map((item) => `${item.reference}=${item.transfer.id}`)
+      .join(", ");
+    await notifyAdmin(
+      `⚠️ POSSIBLE DOUBLE PAYOUT ${order.publicId}: more than one Flutterwave transfer (${summary}). Automation stopped.`,
+    );
+    await prisma.order.update({
+      where: { id: orderId },
+      data: { failureReason: "POSSIBLE DOUBLE PAYOUT — automation stopped" },
+    });
+    return;
+  }
+
+  if (decision.action === "existing") {
+    const { transfer, reference } = decision.found;
+    const terminal = transferTerminalStatus(transfer.status);
+    const onCurrentReference = reference === payout.flutterwaveReference;
+
+    // An older reference that already paid is this payout. Record that
+    // transfer and close the books. A failure or a still-pending transfer
+    // on an older reference must not touch the current attempt.
+    if (terminal === "successful") {
+      if (transfer.id != null && !payout.flutterwaveId) {
         await prisma.payout.update({
           where: { id: payout.id },
-          data: { status: "FAILED" },
+          data: { flutterwaveId: String(transfer.id) },
         });
-        await prisma.order.update({
-          where: { id: orderId },
-          data: { status: "PAYOUT_FAILED" },
-        });
-        return;
       }
+      await completePayout(order, payout.id);
+      return;
     }
-  } catch {
-    // Transfer not found, proceed to create
+
+    if (!onCurrentReference) {
+      await notifyAdmin(
+        `⚠️ Transfer already exists under earlier reference ${reference} (${transfer.status}) for ${order.publicId}. Current attempt ${payout.flutterwaveReference} was left unchanged. Not sending a new payout.`,
+      );
+      return;
+    }
+
+    if (transfer.id != null && !payout.flutterwaveId) {
+      await prisma.payout.update({
+        where: { id: payout.id },
+        data: { flutterwaveId: String(transfer.id) },
+      });
+    }
+
+    if (terminal === "failed") {
+      await prisma.payout.update({
+        where: { id: payout.id },
+        data: { status: "FAILED", completeMessage: transfer.complete_message ?? `FLW ${transfer.status}` },
+      });
+      await prisma.order.update({
+        where: { id: orderId },
+        data: { status: "PAYOUT_FAILED" },
+      });
+      return;
+    }
+
+    // Pending on the current reference: the id is recorded above. Do not send again.
+    return;
   }
 
   const accountNumber = await decryptAccountNumber(order.bankAccountId!);
@@ -144,9 +197,24 @@ export async function completePayoutFromWebhook(
   status: string,
   flwTransferId: string | null,
 ): Promise<void> {
-  const payout = await prisma.payout.findUnique({
-    where: { flutterwaveReference: transferReference },
+  // Match the current reference and every earlier one. A late confirmation
+  // for a reference we already rotated off must not be dropped.
+  const matches = await prisma.payout.findMany({
+    where: {
+      OR: [
+        { flutterwaveReference: transferReference },
+        { previousReferences: { has: transferReference } },
+      ],
+    },
+    take: 2,
   });
+  if (matches.length > 1) {
+    await notifyAdmin(
+      `⚠️ POSSIBLE DOUBLE PAYOUT: reference ${transferReference} matched ${matches.length} payouts. Automation stopped.`,
+    );
+    return;
+  }
+  const payout = matches[0];
   if (!payout) {
     log.info(
       { transferReference, status },
@@ -156,7 +224,38 @@ export async function completePayoutFromWebhook(
   }
 
   if (payout.status === "SUCCESSFUL") {
-    log.info({ payoutId: payout.id }, "Payout already successful; ignoring webhook");
+    if (flwTransferId && payout.flutterwaveId && flwTransferId !== payout.flutterwaveId) {
+      await notifyAdmin(
+        `⚠️ POSSIBLE DOUBLE PAYOUT ${payout.orderId}: already paid as FLW ${payout.flutterwaveId}, webhook brought ${flwTransferId} for ${transferReference}. Automation stopped.`,
+      );
+    } else {
+      log.info({ payoutId: payout.id }, "Payout already successful; ignoring webhook");
+    }
+    return;
+  }
+
+  const onCurrentReference = transferReference === payout.flutterwaveReference;
+  // Webhooks send "SUCCESSFUL"; the REST lookup sends "successful".
+  const normalized = status.toLowerCase();
+
+  // A late failure of a reference we already rotated off must not fail the
+  // attempt that replaced it, and must not stamp that attempt's transfer id.
+  // A success on that older reference is still this payout being paid.
+  if (normalized !== "successful" && !onCurrentReference) {
+    await notifyAdmin(
+      `⚠️ Late ${status} for earlier reference ${transferReference} on order ${payout.orderId}. Current attempt ${payout.flutterwaveReference} was left unchanged.`,
+    );
+    log.warn(
+      { payoutId: payout.id, transferReference, current: payout.flutterwaveReference, status },
+      "Ignoring non-success for an earlier payout reference",
+    );
+    return;
+  }
+
+  if (flwTransferId && payout.flutterwaveId && payout.flutterwaveId !== flwTransferId) {
+    await notifyAdmin(
+      `⚠️ POSSIBLE DOUBLE PAYOUT ${payout.orderId}: payout already has FLW ${payout.flutterwaveId}, webhook brought ${flwTransferId} for ${transferReference}. Automation stopped.`,
+    );
     return;
   }
 
@@ -171,15 +270,12 @@ export async function completePayoutFromWebhook(
     where: { id: payout.orderId },
   });
 
-  // Webhooks send "SUCCESSFUL"; the REST lookup sends "successful".
-  // Anything else that reached this function is a terminal failure.
-  const normalized = status.toLowerCase();
   if (normalized === "successful") {
     await completePayout(order, payout.id);
     return;
   }
 
-  // failed / reversed
+  // failed / reversed, and only for the reference this attempt is using.
   await prisma.$transaction(async (tx) => {
     await tx.payout.update({
       where: { id: payout.id },
@@ -203,7 +299,7 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
   // aborting with P2028 and rolling the whole completion back — which is how
   // payouts end up stuck in PENDING even after FLW has sent the money.
   let completed = false;
-  await prisma.$transaction(async (tx) => {
+  const paid = await prisma.$transaction(async (tx) => {
     // One winner. A webhook and the worker can both observe a non-successful
     // payout and call this; the second must not debit the saved balance again.
     const claimed = await tx.payout.updateMany({
@@ -331,6 +427,10 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
         payload: { orderId: order.id },
       },
     });
+    return {
+      retryCount: payoutRow?.retryCount ?? 0,
+      flutterwaveId: payoutRow?.flutterwaveId ?? null,
+    };
   }, { timeout: 30_000, maxWait: 10_000 });
 
   if (!completed) return;
@@ -339,4 +439,14 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
     { orderId: order.id, publicId: order.publicId },
     "Payout completed",
   );
+
+  // Ordinary first-try payouts stay quiet. A retried one confirms in the
+  // alert chat so the admin who pressed Retry can see it land.
+  if (paid && paid.retryCount > 0) {
+    await notifyAdmin(
+      `✅ ${order.publicId} paid, FLW transfer ${paid.flutterwaveId ?? "unknown"}`,
+    ).catch((err) => {
+      log.error({ err, orderId: order.id }, "Failed to send payout-paid admin alert");
+    });
+  }
 }

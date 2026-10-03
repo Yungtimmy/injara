@@ -288,6 +288,20 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
     return;
   }
 
+  if (
+    action === "payouts" ||
+    action === "retryno" ||
+    action.startsWith("retry:") ||
+    action.startsWith("retryok:") ||
+    action.startsWith("pd:") ||
+    action.startsWith("sync:") ||
+    action.startsWith("requeue:")
+  ) {
+    const { handlePayoutAdminCallback } = await import("./admin/payouts.js");
+    await handlePayoutAdminCallback(ctx, action);
+    return;
+  }
+
   switch (action) {
     case "treasury": {
       const { getTreasury, availableInj } = await import("../services/treasury.js");

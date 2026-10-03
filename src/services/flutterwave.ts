@@ -1,6 +1,6 @@
 import { getEnv } from "../config/env.js";
 import { childLogger } from "../utils/logger.js";
-import { flwFetch } from "./flw-proxy.js";
+import { flwFetch, type FlwHttpResponse } from "./flw-proxy.js";
 
 const log = childLogger({ service: "flutterwave" });
 
@@ -244,6 +244,134 @@ export interface FlwTransfer {
   complete_message?: string;
 }
 
+export type TransferLookup =
+  | { result: "found"; transfers: FlwTransfer[] }
+  | { result: "none" }
+  | { result: "error"; reason: string };
+
+interface FlwPageInfo {
+  total?: unknown;
+  current_page?: unknown;
+  total_pages?: unknown;
+}
+
+interface FlwTransferListBody {
+  status?: string;
+  message?: string;
+  data?: unknown;
+  meta?: FlwPageInfo & { page_info?: FlwPageInfo };
+  page_info?: FlwPageInfo;
+}
+
+function finitePageNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/**
+ * A definite answer is one complete page. Flutterwave paginates this list,
+ * so a later page can hold the transfer we would otherwise call "not sent".
+ */
+function incompleteTransferListReason(body: FlwTransferListBody, rowCount: number): string | null {
+  const nested = body.meta?.page_info;
+  const top = body.page_info;
+  const totalPages = finitePageNumber(nested?.total_pages ?? top?.total_pages ?? body.meta?.total_pages);
+  const currentPage = finitePageNumber(nested?.current_page ?? top?.current_page ?? body.meta?.current_page);
+  const total = finitePageNumber(nested?.total ?? top?.total ?? body.meta?.total);
+
+  if (totalPages != null && totalPages > 1) {
+    return `transfer list has ${totalPages} pages`;
+  }
+  if (currentPage != null && currentPage > 1) {
+    return `transfer list is page ${currentPage}, not a complete list`;
+  }
+  if (total != null && total > rowCount) {
+    return `transfer list total ${total} exceeds ${rowCount} returned rows`;
+  }
+  return null;
+}
+
+function transferRowReference(row: unknown): string | null {
+  if (!row || typeof row !== "object") return null;
+  const reference = (row as { reference?: unknown }).reference;
+  if (typeof reference !== "string") return null;
+  const trimmed = reference.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Strict "was this reference already sent?" check.
+ * "No transfer" counts only for HTTP 200 with status "success" and an empty list.
+ * Timeouts, non-JSON, non-200, and any other body are errors — callers must
+ * not treat those as permission to send money.
+ * A list that spans more than one page, or a row with no reference, is also
+ * unknown: we cannot tell whether this payout's transfer is in the part we
+ * did not see.
+ */
+export async function lookupTransfersStrict(reference: string): Promise<TransferLookup> {
+  let response: FlwHttpResponse;
+  try {
+    response = await flwFetch(
+      `${FLW_BASE}/transfers?reference=${encodeURIComponent(reference)}`,
+      {
+        headers: headers(),
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+  } catch (err) {
+    return { result: "error", reason: (err as Error).message || "request failed" };
+  }
+
+  if (!response.ok || response.status !== 200) {
+    return { result: "error", reason: `HTTP ${response.status}` };
+  }
+
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (err) {
+    return { result: "error", reason: (err as Error).message || "empty body" };
+  }
+
+  let data: FlwTransferListBody;
+  try {
+    data = JSON.parse(text) as FlwTransferListBody;
+  } catch {
+    return { result: "error", reason: "non-JSON" };
+  }
+
+  if (data.status !== "success") {
+    return { result: "error", reason: data.message || `status ${data.status ?? "missing"}` };
+  }
+  if (!Array.isArray(data.data)) {
+    return { result: "error", reason: "missing data list" };
+  }
+
+  const incomplete = incompleteTransferListReason(data, data.data.length);
+  if (incomplete) return { result: "error", reason: incomplete };
+
+  const rows: FlwTransfer[] = [];
+  for (const row of data.data) {
+    const rowReference = transferRowReference(row);
+    if (!rowReference) {
+      return { result: "error", reason: "transfer row missing reference" };
+    }
+    const transfer = row as FlwTransfer;
+    rows.push({ ...transfer, reference: rowReference });
+  }
+
+  // Flutterwave's reference filter is not a guarantee. A prefix or a loose
+  // match can return someone else's transfer, or this payout's other
+  // reference. Only an exact reference is this lookup's transfer.
+  const exact = rows.filter((transfer) => transfer.reference === reference);
+  if (exact.length === 0) return { result: "none" };
+  return { result: "found", transfers: exact };
+}
+
 export async function initiateTransfer(args: {
   bankCode: string;
   accountNumber: string;
@@ -279,8 +407,12 @@ export async function initiateTransfer(args: {
   };
 
   if (data.status === "error" && data.message?.includes("Duplicate reference")) {
-    const existing = await getTransferByReference(args.reference);
-    return existing;
+    const existing = await lookupTransfersStrict(args.reference);
+    if (existing.result === "found") return existing.transfers[0]!;
+    const detail = existing.result === "error" ? existing.reason : "empty list";
+    throw new Error(
+      `FLW duplicate reference but transfer lookup was ${existing.result} (${detail}) for ${args.reference}`,
+    );
   }
 
   if (data.status !== "success") {

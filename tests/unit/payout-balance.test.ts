@@ -3,6 +3,7 @@ import { FLW_PAYOUT_FEE_KOBO } from "../../src/config/constants.js";
 
 const m = vi.hoisted(() => {
   const payoutFindUnique = vi.fn();
+  const payoutFindMany = vi.fn();
   const orderFindUniqueOrThrow = vi.fn();
   const txPayoutUpdateMany = vi.fn();
   const txPayoutFindUnique = vi.fn();
@@ -25,12 +26,13 @@ const m = vi.hoisted(() => {
     $executeRaw: txExecuteRaw,
   };
   const prisma = {
-    payout: { findUnique: payoutFindUnique, update: txPayoutUpdate },
+    payout: { findUnique: payoutFindUnique, findMany: payoutFindMany, update: txPayoutUpdate },
     order: { findUniqueOrThrow: orderFindUniqueOrThrow, update: txOrderUpdate },
     $transaction: vi.fn(async (cb: (client: typeof tx) => unknown) => cb(tx)),
   };
   return {
     payoutFindUnique,
+    payoutFindMany,
     orderFindUniqueOrThrow,
     txPayoutUpdateMany,
     txPayoutFindUnique,
@@ -61,14 +63,18 @@ const ORDER = {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  m.payoutFindUnique.mockResolvedValue({
+  const payout = {
     id: "po_1",
     orderId: ORDER.id,
     status: "PENDING",
     amountKobo: PAYOUT_KOBO,
     flutterwaveId: "99",
     flutterwaveReference: "injara_po_sell_1",
-  });
+    previousReferences: [] as string[],
+    retryCount: 0,
+  };
+  m.payoutFindUnique.mockResolvedValue(payout);
+  m.payoutFindMany.mockResolvedValue([payout]);
   m.orderFindUniqueOrThrow.mockResolvedValue(ORDER);
   m.txPayoutUpdateMany.mockResolvedValue({ count: 1 });
   m.txPayoutFindUnique.mockResolvedValue({ id: "po_1", amountKobo: PAYOUT_KOBO });
@@ -86,10 +92,11 @@ describe("completePayout saved NGN balance", () => {
 
     await completePayoutFromWebhook("injara_po_sell_1", "SUCCESSFUL", "99");
 
+    expect(FLW_PAYOUT_FEE_KOBO).toBe(1075n);
     expect(m.txTreasuryUpdate).toHaveBeenCalledTimes(1);
     expect(m.txTreasuryUpdate.mock.calls[0]![0].data).toEqual({
       reservedNgnKobo: 0n,
-      flwAvailableNgnKobo: 500_000n - reserved,
+      flwAvailableNgnKobo: 500_000n - PAYOUT_KOBO - 1075n,
     });
   });
 
@@ -112,5 +119,39 @@ describe("completePayout saved NGN balance", () => {
 
     expect(m.txTreasuryUpdate).not.toHaveBeenCalled();
     expect(m.postTx).not.toHaveBeenCalled();
+  });
+
+  it("debits once when an earlier reference is the one that paid", async () => {
+    const reserved = PAYOUT_KOBO + FLW_PAYOUT_FEE_KOBO;
+    m.payoutFindMany.mockResolvedValue([
+      {
+        id: "po_1",
+        orderId: ORDER.id,
+        status: "PENDING",
+        amountKobo: PAYOUT_KOBO,
+        flutterwaveId: null,
+        flutterwaveReference: "injara_po_sell_1_r2",
+        previousReferences: ["injara_po_sell_1"],
+        retryCount: 1,
+      },
+    ]);
+    m.txTreasuryFindUnique.mockResolvedValue({
+      flwAvailableNgnKobo: 500_000n,
+      reservedNgnKobo: reserved,
+    });
+
+    await completePayoutFromWebhook("injara_po_sell_1", "SUCCESSFUL", "99");
+
+    expect(m.txTreasuryUpdate).toHaveBeenCalledTimes(1);
+    expect(m.txTreasuryUpdate.mock.calls[0]![0].data).toEqual({
+      reservedNgnKobo: 0n,
+      flwAvailableNgnKobo: 500_000n - PAYOUT_KOBO - 1075n,
+    });
+
+    m.txPayoutUpdateMany.mockResolvedValue({ count: 0 });
+    await completePayoutFromWebhook("injara_po_sell_1", "SUCCESSFUL", "99");
+
+    expect(m.txTreasuryUpdate).toHaveBeenCalledTimes(1);
+    expect(m.postTx).toHaveBeenCalledTimes(3);
   });
 });

@@ -11,15 +11,53 @@ export function setBot(bot: any) {
   _bot = bot;
 }
 
-async function sendMessage(chatId: string, text: string, options?: any): Promise<void> {
+export interface AdminAlertOptions {
+  reply_markup?: {
+    inline_keyboard: Array<Array<{ text: string; callback_data?: string; url?: string }>>;
+  };
+}
+
+async function sendMessage(chatId: string, text: string, options?: AdminAlertOptions): Promise<boolean> {
   if (!_bot) {
     log.warn("Bot not set, cannot send message");
-    return;
+    return false;
   }
   try {
     await _bot.api.sendMessage(chatId, text, options);
+    return true;
   } catch (err) {
     log.error({ err, chatId }, "Failed to send Telegram message");
+    return false;
+  }
+}
+
+export function adminAlertDestinations(source: NodeJS.ProcessEnv = process.env): {
+  chatId: string | null;
+  adminIds: string[];
+} {
+  const chatId = (source.ADMIN_ALERT_CHAT_ID ?? "").trim() || null;
+  const adminIds = (source.ADMIN_TELEGRAM_IDS ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
+  return { chatId, adminIds };
+}
+
+/** Boot log so a missing alert chat is obvious on both the app and the worker. */
+export function warnIfAdminAlertsUnrouted(logger: {
+  warn: (obj: object, msg: string) => void;
+  error: (obj: object, msg: string) => void;
+}): void {
+  const { chatId, adminIds } = adminAlertDestinations();
+  if (!chatId && adminIds.length === 0) {
+    logger.error(
+      {},
+      "admin alerts have no destination: set ADMIN_ALERT_CHAT_ID or ADMIN_TELEGRAM_IDS",
+    );
+    return;
+  }
+  if (!chatId) {
+    logger.warn({}, "admin alerts will DM ADMIN_TELEGRAM_IDS");
   }
 }
 
@@ -133,8 +171,28 @@ export async function notifySendInstructions(
   await sendMessage(order.user.telegramId, msg);
 }
 
-export async function notifyAdmin(message: string): Promise<void> {
-  const env = process.env.ADMIN_ALERT_CHAT_ID;
-  if (!env) return;
-  await sendMessage(env, `Admin Alert\n\n${message}`);
+/**
+ * Deliver an admin alert. Uses ADMIN_ALERT_CHAT_ID when it is set. When it
+ * is missing, or the group send fails, DM every id in ADMIN_TELEGRAM_IDS.
+ * Never drops an alert on the floor just because the group chat is unset.
+ */
+export async function notifyAdmin(message: string, options?: AdminAlertOptions): Promise<void> {
+  const { chatId, adminIds } = adminAlertDestinations();
+  const text = `Admin Alert\n\n${message}`;
+
+  if (!chatId && adminIds.length === 0) {
+    log.error("admin alerts have no destination");
+    return;
+  }
+
+  if (chatId) {
+    const delivered = await sendMessage(chatId, text, options);
+    if (delivered) return;
+    if (adminIds.length === 0) return;
+    log.warn({ chatId }, "Alert chat send failed; falling back to admin DMs");
+  }
+
+  for (const id of adminIds) {
+    await sendMessage(id, text, options);
+  }
 }

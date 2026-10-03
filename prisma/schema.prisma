@@ -201,6 +201,10 @@ model Payout {
   resolvedName         String       @map("resolved_name")
   keyVersion           Int          @default(1) @map("key_version")
   completeMessage      String?      @map("complete_message")
+  /// Every Flutterwave reference previously used for this payout, oldest first.
+  /// The current reference lives in flutterwaveReference.
+  previousReferences   String[]     @default([]) @map("previous_references")
+  retryCount           Int          @default(0) @map("retry_count")
   createdAt            DateTime     @default(now()) @map("created_at")
   updatedAt            DateTime     @updatedAt @map("updated_at")
   order                Order        @relation(fields: [orderId], references: [id])
@@ -330,6 +334,9 @@ model OutboxJob {
   lockedBy        String?   @map("locked_by")
   processedAt     DateTime? @map("processed_at")
   lastError       String?   @map("last_error")
+  /// Set when the job exhausts retries. Drives the payout alert and the
+  /// 30-minute wait before retrying an ambiguous Flutterwave failure.
+  deadLetteredAt  DateTime? @map("dead_lettered_at")
   webhookEventId  String?   @map("webhook_event_id")
   createdAt       DateTime  @default(now()) @map("created_at")
   @@index([processedAt, runAfter])
@@ -370,5 +377,6 @@ model NGNPoolAlertState {
   id                Int       @id @default(1)
   lastAlertedAt     DateTime? @map("last_alerted_at")
   reservedAlertedAt DateTime? @map("reserved_alerted_at")
+  payoutAlertedAt   DateTime? @map("payout_alerted_at")
   @@map("ngn_pool_alert_state")
 }

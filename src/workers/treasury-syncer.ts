@@ -7,6 +7,7 @@ import {
 } from "../services/flw-poll.js";
 import { checkNgnPoolAlert } from "../services/ngn-pool-alert.js";
 import { checkReservedStuckAlert } from "../services/reserved-stuck-alert.js";
+import { checkStuckPayoutAlert } from "../services/payout-stuck-alert.js";
 import { notifyAdmin } from "../services/notifications.js";
 import { getEnv } from "../config/env.js";
 import { childLogger } from "../utils/logger.js";
@@ -94,6 +95,14 @@ export async function runTreasurySyncer(): Promise<void> {
       await checkReservedStuckAlert(notifyAdmin);
     } catch (err) {
       log.error({ err }, "Reserved-stuck alert check error");
+    }
+
+    // Payouts that gave up or are still sitting at Flutterwave. The immediate
+    // dead-letter alert is separate; this is the 30-minute reminder.
+    try {
+      await checkStuckPayoutAlert((message, options) => notifyAdmin(message, options));
+    } catch (err) {
+      log.error({ err }, "Stuck payout alert check error");
     }
 
     await new Promise((resolve) => setTimeout(resolve, LOOP_MS));
