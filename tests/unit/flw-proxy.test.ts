@@ -110,6 +110,21 @@ describe("flutterwavePathNeedsWhitelistedIp", () => {
 });
 
 describe("flwFetch", () => {
+  it("sends transfer lookups through the proxy under the transfers scope", async () => {
+    m.env.FLW_PROXY_URL = PRIMARY;
+    m.env.FLW_PROXY_SCOPE = "transfers";
+    const globalFetch = vi.spyOn(globalThis, "fetch");
+    const url = "https://api.flutterwave.com/v3/transfers?reference=injara_po_sell_1";
+
+    await flwFetch(url);
+
+    expect(globalFetch).not.toHaveBeenCalled();
+    expect(m.undiciFetch).toHaveBeenCalledTimes(1);
+    const [calledUrl, init] = m.undiciFetch.mock.calls[0] as [string, { dispatcher: { url: string } }];
+    expect(calledUrl).toBe(url);
+    expect(init.dispatcher.url).toBe(PRIMARY);
+  });
+
   it("sends transfer requests through FLW_PROXY_URL and not the global fetch", async () => {
     m.env.FLW_PROXY_URL = PRIMARY;
     m.env.FIXIE_URL = FIXIE;

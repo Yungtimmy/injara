@@ -35,6 +35,9 @@ vi.mock("../../src/services/flutterwave.js", () => ({
   lookupTransfersStrict: m.lookupTransfersStrict,
   initiateTransfer: m.initiateTransfer,
 }));
+vi.mock("../../src/services/treasury.js", () => ({
+  refreshTreasuryNgnBestEffort: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock("../../src/services/banking.js", () => ({
   decryptAccountNumber: m.decryptAccountNumber,
 }));
@@ -46,6 +49,7 @@ vi.mock("../../src/utils/logger.js", () => ({
   childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
 }));
 
+import { refreshTreasuryNgnBestEffort } from "../../src/services/treasury.js";
 import { completePayoutFromWebhook, processPayoutNgn } from "../../src/workers/processors/payout-ngn.js";
 
 const order = {
@@ -115,6 +119,7 @@ describe("processPayoutNgn lookup guard", () => {
 
     await processPayoutNgn({ payload: { orderId: "ord1" } });
 
+    expect(refreshTreasuryNgnBestEffort).toHaveBeenCalledTimes(1);
     expect(m.initiateTransfer).toHaveBeenCalledWith(
       expect.objectContaining({ reference: "injara_po_sell_20261003_65b1_r2" }),
     );
@@ -174,7 +179,15 @@ describe("completePayoutFromWebhook earlier references", () => {
 
   it("completes a late success that matches an earlier reference", async () => {
     const tx = {
-      payout: { update: vi.fn().mockResolvedValue({ retryCount: 1, flutterwaveId: "42" }) },
+      payout: {
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUnique: vi.fn().mockResolvedValue({
+          amountKobo: payout.amountKobo,
+          retryCount: 1,
+          flutterwaveId: "42",
+        }),
+        update: vi.fn().mockResolvedValue({ retryCount: 1, flutterwaveId: "42" }),
+      },
       order: { update: vi.fn().mockResolvedValue(order) },
       outboxJob: { create: vi.fn().mockResolvedValue({}) },
       $executeRaw: vi.fn(),
