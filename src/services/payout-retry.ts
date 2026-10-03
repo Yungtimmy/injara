@@ -520,9 +520,38 @@ export async function requeuePayoutJob(args: {
   await notifyAdmin(`🔁 Payout job requeued by ${who}: ${order.publicId}`).catch(() => {});
 }
 
-export async function syncPayoutStatus(publicId: string): Promise<string> {
+export type PayoutSyncResult =
+  | { kind: "missing" }
+  | { kind: "unknown" }
+  | { kind: "double" }
+  | { kind: "absent" }
+  | { kind: "paid"; publicId: string; transferId: string | null }
+  | {
+      kind: "rejected";
+      status: string | undefined;
+      onCurrentReference: boolean;
+      reference: string;
+      currentReference: string;
+      /** True only when this call moved the payout to FAILED. */
+      applied: boolean;
+    }
+  | {
+      kind: "pending";
+      status: string | undefined;
+      onCurrentReference: boolean;
+      reference: string;
+      currentReference: string;
+      transferId: string | null;
+    };
+
+/**
+ * Read Flutterwave for every reference this payout has used and apply the
+ * same terminal outcome as Admin → Sync. Never creates a transfer.
+ * The admin button formats the result; the worker sweep acts on it.
+ */
+export async function syncPayoutWithFlutterwave(publicId: string): Promise<PayoutSyncResult> {
   const { order, payout } = await loadOrder(publicId);
-  if (!payout) throw new PayoutActionError("No payout to sync.");
+  if (!payout) return { kind: "missing" };
 
   const refs = referencesEverSent(payout);
   const raw: Array<{ reference: string; lookup: Awaited<ReturnType<typeof lookupTransfersStrict>> }> = [];
@@ -530,18 +559,14 @@ export async function syncPayoutStatus(publicId: string): Promise<string> {
     raw.push({ reference: ref, lookup: await lookupTransfersStrict(ref) });
   }
   const decision = interpretTransferLookups(raw, refs);
-  if (decision.action === "unknown") {
-    throw new PayoutActionError("Couldn't confirm with Flutterwave, try later.");
-  }
+  if (decision.action === "unknown") return { kind: "unknown" };
   if (decision.action === "double") {
     await notifyAdmin(
       `⚠️ POSSIBLE DOUBLE PAYOUT ${order.publicId}: ${decision.found.map((item) => item.reference).join(", ")}. Sync stopped.`,
     );
-    return "⚠️ POSSIBLE DOUBLE PAYOUT. Sync stopped. Check Flutterwave before doing anything else.";
+    return { kind: "double" };
   }
-  if (decision.action === "send") {
-    return "Flutterwave has no transfer for this payout.";
-  }
+  if (decision.action === "send") return { kind: "absent" };
 
   const { transfer, reference } = decision.found;
   const transferId = transfer.id != null ? String(transfer.id) : null;
@@ -550,15 +575,19 @@ export async function syncPayoutStatus(publicId: string): Promise<string> {
 
   if (terminal === "successful") {
     await completePayoutFromWebhook(reference, terminal, transferId);
-    return `Synced: ${order.publicId} paid (FLW ${transferId ?? "unknown"}).`;
+    return { kind: "paid", publicId: order.publicId, transferId };
   }
 
   if (terminal === "failed" || terminal === "reversed") {
-    await completePayoutFromWebhook(reference, terminal, transferId);
-    if (!onCurrentReference) {
-      return `Earlier reference ${reference} was ${transfer.status}. Current attempt ${payout.flutterwaveReference} was left unchanged.`;
-    }
-    return `Synced: Flutterwave rejected the transfer (${transfer.status}).`;
+    const applied = await completePayoutFromWebhook(reference, terminal, transferId);
+    return {
+      kind: "rejected",
+      status: transfer.status,
+      onCurrentReference,
+      reference,
+      currentReference: payout.flutterwaveReference,
+      applied: applied === "failed",
+    };
   }
 
   // Only the transfer on the reference this attempt is using may be recorded.
@@ -568,10 +597,39 @@ export async function syncPayoutStatus(publicId: string): Promise<string> {
       data: { flutterwaveId: transferId },
     });
   }
-  if (!onCurrentReference) {
-    return `Earlier reference ${reference} is ${transfer.status || "pending"}. Current attempt ${payout.flutterwaveReference} was left unchanged.`;
+  return {
+    kind: "pending",
+    status: transfer.status,
+    onCurrentReference,
+    reference,
+    currentReference: payout.flutterwaveReference,
+    transferId,
+  };
+}
+
+export async function syncPayoutStatus(publicId: string): Promise<string> {
+  const result = await syncPayoutWithFlutterwave(publicId);
+  if (result.kind === "missing") throw new PayoutActionError("No payout to sync.");
+  if (result.kind === "unknown") {
+    throw new PayoutActionError("Couldn't confirm with Flutterwave, try later.");
   }
-  return `Still processing at Flutterwave${transferId ? ` (transfer ${transferId})` : ""}.`;
+  if (result.kind === "double") {
+    return "⚠️ POSSIBLE DOUBLE PAYOUT. Sync stopped. Check Flutterwave before doing anything else.";
+  }
+  if (result.kind === "absent") return "Flutterwave has no transfer for this payout.";
+  if (result.kind === "paid") {
+    return `Synced: ${result.publicId} paid (FLW ${result.transferId ?? "unknown"}).`;
+  }
+  if (result.kind === "rejected") {
+    if (!result.onCurrentReference) {
+      return `Earlier reference ${result.reference} was ${result.status}. Current attempt ${result.currentReference} was left unchanged.`;
+    }
+    return `Synced: Flutterwave rejected the transfer (${result.status}).`;
+  }
+  if (!result.onCurrentReference) {
+    return `Earlier reference ${result.reference} is ${result.status || "pending"}. Current attempt ${result.currentReference} was left unchanged.`;
+  }
+  return `Still processing at Flutterwave${result.transferId ? ` (transfer ${result.transferId})` : ""}.`;
 }
 
 const STUCK_STATUSES = ["DEPOSIT_CONFIRMED", "PAYOUT_PENDING", "PAYOUT_PROCESSING", "PAYOUT_FAILED"] as const;

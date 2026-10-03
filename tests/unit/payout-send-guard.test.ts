@@ -300,18 +300,37 @@ describe("completePayoutFromWebhook earlier references", () => {
     ]);
     m.prisma.order.findUniqueOrThrow.mockResolvedValue(order);
     const tx = {
-      payout: { update: vi.fn().mockResolvedValue({}) },
-      order: { update: vi.fn().mockResolvedValue(order) },
+      payout: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      order: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
     };
     m.prisma.$transaction.mockImplementation(async (fn: (client: typeof tx) => Promise<void>) => fn(tx));
 
     await completePayoutFromWebhook(payout.flutterwaveReference, "failed", "42");
 
-    expect(tx.payout.update).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ status: "FAILED" }) }),
+    expect(tx.payout.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ status: { in: ["PENDING", "PROCESSING"] } }),
+        data: expect.objectContaining({ status: "FAILED" }),
+      }),
     );
-    expect(tx.order.update).toHaveBeenCalledWith(
+    expect(tx.order.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ status: "PAYOUT_FAILED" }) }),
     );
+  });
+
+  it("does not fail the order when completion already won the payout row", async () => {
+    m.prisma.payout.findMany.mockResolvedValue([
+      { ...payout, status: "PENDING", flutterwaveId: null },
+    ]);
+    m.prisma.order.findUniqueOrThrow.mockResolvedValue(order);
+    const tx = {
+      payout: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+      order: { updateMany: vi.fn() },
+    };
+    m.prisma.$transaction.mockImplementation(async (fn: (client: typeof tx) => Promise<void>) => fn(tx));
+
+    await completePayoutFromWebhook(payout.flutterwaveReference, "failed", "42");
+
+    expect(tx.order.updateMany).not.toHaveBeenCalled();
   });
 });

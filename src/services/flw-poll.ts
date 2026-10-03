@@ -3,6 +3,13 @@
  * The timers exist so a missed webhook or a drifting NGN balance is caught
  * without polling every minute (that exhausted the Fixie proxy quota).
  */
+import {
+  PAYOUT_RETRY_SUFFIX_CAP,
+  PAYOUT_STATUS_SYNC_AFTER_MS,
+  PAYOUT_STATUS_SYNC_BATCH,
+  PAYOUT_STATUS_SYNC_INTERVAL_MS,
+  PAYOUT_STATUS_SYNC_TICK_MS,
+} from "../config/constants.js";
 
 /** Live balance API, as opposed to the FLW_NGN_BALANCE_KOBO pin. */
 export function ngnBalanceApiEnabled(env: {
@@ -83,4 +90,35 @@ export function chargeVerifyDecision(input: {
     return "backoff";
   }
   return "verify";
+}
+
+/**
+ * True when an in-progress payout is old enough to ask Flutterwave, and the
+ * last automatic check (if any) is outside the gap. `lastCheckedAtMs === null`
+ * means this payout has never been checked.
+ */
+export function payoutStatusCheckDue(input: {
+  nowMs: number;
+  inProgressSinceMs: number;
+  lastCheckedAtMs: number | null;
+  minAgeMs?: number;
+  intervalMs?: number;
+}): boolean {
+  const minAgeMs = input.minAgeMs ?? PAYOUT_STATUS_SYNC_AFTER_MS;
+  const intervalMs = input.intervalMs ?? PAYOUT_STATUS_SYNC_INTERVAL_MS;
+  if (input.nowMs - input.inProgressSinceMs < minAgeMs) return false;
+  if (input.lastCheckedAtMs !== null && input.nowMs - input.lastCheckedAtMs < intervalMs) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Hard ceiling for this job on one worker. The sweep lock stops a second
+ * worker from running at the same time, and each payout is skipped until
+ * its stored check time is older than the interval.
+ */
+export function maxPayoutStatusFixieRequestsPerHour(): number {
+  const sweepsPerHour = (60 * 60 * 1000) / PAYOUT_STATUS_SYNC_TICK_MS;
+  return sweepsPerHour * PAYOUT_STATUS_SYNC_BATCH * PAYOUT_RETRY_SUFFIX_CAP;
 }

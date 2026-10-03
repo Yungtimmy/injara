@@ -26,6 +26,19 @@ export const PAYOUT_STUCK_AFTER_MS = 15 * 60 * 1000;
 /** Cooldown between stuck-payout reminder alerts. */
 export const PAYOUT_STUCK_COOLDOWN_MS = 30 * 60 * 1000;
 
+/**
+ * Automatic Flutterwave status check for a payout that is still sending.
+ * Independent of the stuck-payout alert timers above.
+ *
+ * A sweep runs every 5 minutes and checks at most 2 payouts. Each check
+ * looks up at most PAYOUT_RETRY_SUFFIX_CAP references (the original transfer
+ * plus `_r2`…`_r5`). Ceiling: (60/5) * 2 * 5 = 120 Fixie requests per hour.
+ */
+export const PAYOUT_STATUS_SYNC_AFTER_MS = 15 * 60 * 1000;
+export const PAYOUT_STATUS_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+export const PAYOUT_STATUS_SYNC_BATCH = 2;
+export const PAYOUT_STATUS_SYNC_TICK_MS = 5 * 60 * 1000;
+
 /** An admin retry plan expires if it isn't confirmed within this window. */
 export const PAYOUT_RETRY_PLAN_TTL_MS = 5 * 60 * 1000;
 

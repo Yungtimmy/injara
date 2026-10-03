@@ -205,6 +205,9 @@ model Payout {
   /// The current reference lives in flutterwaveReference.
   previousReferences   String[]     @default([]) @map("previous_references")
   retryCount           Int          @default(0) @map("retry_count")
+  /// When the worker last asked Flutterwave for this payout's transfer status.
+  /// Null until that automatic check runs. A restart reads this instead of an in-memory timer.
+  statusCheckedAt      DateTime?    @map("status_checked_at")
   createdAt            DateTime     @default(now()) @map("created_at")
   updatedAt            DateTime     @updatedAt @map("updated_at")
   order                Order        @relation(fields: [orderId], references: [id])

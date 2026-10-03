@@ -196,7 +196,7 @@ export async function completePayoutFromWebhook(
   transferReference: string,
   status: string,
   flwTransferId: string | null,
-): Promise<void> {
+): Promise<"completed" | "failed" | "ignored"> {
   // Match the current reference and every earlier one. A late confirmation
   // for a reference we already rotated off must not be dropped.
   const matches = await prisma.payout.findMany({
@@ -212,7 +212,7 @@ export async function completePayoutFromWebhook(
     await notifyAdmin(
       `⚠️ POSSIBLE DOUBLE PAYOUT: reference ${transferReference} matched ${matches.length} payouts. Automation stopped.`,
     );
-    return;
+    return "ignored";
   }
   const payout = matches[0];
   if (!payout) {
@@ -220,7 +220,7 @@ export async function completePayoutFromWebhook(
       { transferReference, status },
       "Transfer webhook for unknown payout reference; ignoring",
     );
-    return;
+    return "ignored";
   }
 
   if (payout.status === "SUCCESSFUL") {
@@ -231,7 +231,7 @@ export async function completePayoutFromWebhook(
     } else {
       log.info({ payoutId: payout.id }, "Payout already successful; ignoring webhook");
     }
-    return;
+    return "ignored";
   }
 
   const onCurrentReference = transferReference === payout.flutterwaveReference;
@@ -249,14 +249,14 @@ export async function completePayoutFromWebhook(
       { payoutId: payout.id, transferReference, current: payout.flutterwaveReference, status },
       "Ignoring non-success for an earlier payout reference",
     );
-    return;
+    return "ignored";
   }
 
   if (flwTransferId && payout.flutterwaveId && payout.flutterwaveId !== flwTransferId) {
     await notifyAdmin(
       `⚠️ POSSIBLE DOUBLE PAYOUT ${payout.orderId}: payout already has FLW ${payout.flutterwaveId}, webhook brought ${flwTransferId} for ${transferReference}. Automation stopped.`,
     );
-    return;
+    return "ignored";
   }
 
   if (flwTransferId && payout.flutterwaveId !== flwTransferId) {
@@ -271,28 +271,40 @@ export async function completePayoutFromWebhook(
   });
 
   if (normalized === "successful") {
-    await completePayout(order, payout.id);
-    return;
+    const completed = await completePayout(order, payout.id);
+    return completed ? "completed" : "ignored";
   }
 
   // failed / reversed, and only for the reference this attempt is using.
-  await prisma.$transaction(async (tx) => {
-    await tx.payout.update({
-      where: { id: payout.id },
+  // The status guard is the race with a webhook or Sync that already
+  // completed this payout: the loser must not flip it back to FAILED.
+  const applied = await prisma.$transaction(async (tx) => {
+    const failed = await tx.payout.updateMany({
+      where: { id: payout.id, status: { in: ["PENDING", "PROCESSING"] } },
       data: { status: "FAILED", completeMessage: `FLW webhook: ${status}` },
     });
-    await tx.order.update({
-      where: { id: order.id },
+    if (failed.count !== 1) return false;
+    await tx.order.updateMany({
+      where: { id: order.id, status: { notIn: ["COMPLETED", "REFUNDED"] } },
       data: { status: "PAYOUT_FAILED" },
     });
+    return true;
   });
+  if (!applied) {
+    log.info(
+      { payoutId: payout.id, orderId: order.id, status },
+      "Payout failure skipped; status already moved",
+    );
+    return "ignored";
+  }
   log.warn(
     { payoutId: payout.id, orderId: order.id, status },
     "Payout failed per FLW transfer webhook",
   );
+  return "failed";
 }
 
-async function completePayout(order: any, payoutId: string): Promise<void> {
+async function completePayout(order: any, payoutId: string): Promise<boolean> {
   // Prisma's default 5s interactive-transaction timeout is too tight here:
   // three ledger posting groups (each with balance assertions) plus the
   // treasury row lock routinely exceed it on a pooled Postgres (Supabase),
@@ -433,7 +445,7 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
     };
   }, { timeout: 30_000, maxWait: 10_000 });
 
-  if (!completed) return;
+  if (!completed) return false;
 
   log.info(
     { orderId: order.id, publicId: order.publicId },
@@ -449,4 +461,5 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
       log.error({ err, orderId: order.id }, "Failed to send payout-paid admin alert");
     });
   }
+  return true;
 }
