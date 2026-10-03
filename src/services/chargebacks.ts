@@ -3,6 +3,7 @@ import type { PrismaTransactionClient } from "../db/tx.js";
 import { childLogger } from "../utils/logger.js";
 import { postTxOnce } from "./ledger.js";
 import {
+  ChargebackLookupError,
   fetchChargeback,
   respondToChargeback,
   type FlwChargeback,
@@ -15,6 +16,7 @@ import {
   formatWat,
   isPreSendBuyStatus,
   normalizeChargebackStatus,
+  normalizePaymentType,
   normalizeStage,
   OPEN_CHARGEBACK_STATUSES,
   parseChargebackAmountKobo,
@@ -60,7 +62,8 @@ export async function refundBlockedReason(orderId: string): Promise<string | nul
 
 /**
  * Idempotent processor for webhook deliveries and poller jobs.
- * Always re-fetches the chargeback and treats that response as the status.
+ * Matches the order from data we already stored before calling Flutterwave.
+ * A lookup that is not an exact id/flw_ref hit is recorded unmatched.
  */
 export async function processFlwChargeback(job: ChargebackJob): Promise<void> {
   const webhookEventId = job.webhookEventId ?? job.payload?.webhookEventId ?? null;
@@ -70,19 +73,67 @@ export async function processFlwChargeback(job: ChargebackJob): Promise<void> {
     if (webhook?.processedAt) return;
   }
 
-  const hint = hintFrom(job.payload?.chargeback ?? webhook?.payload);
-  if (!hint.id && !hint.flwRef) {
-    if (webhook) {
-      await prisma.webhookEvent.update({
-        where: { id: webhook.id },
-        data: { processedAt: new Date(), processError: "chargeback payload missing id" },
-      });
+  const fromPoll =
+    job.payload?.source === "poll" ? chargebackRecord(job.payload.chargeback) : null;
+  const fromHook = chargebackRecord(webhook?.payload);
+  let remote = fromPoll ?? fromHook;
+  let lookedUp = false;
+
+  if (!remote) {
+    const hint = hintFrom(job.payload?.chargeback ?? webhook?.payload);
+    if (!hint.id && !hint.flwRef) {
+      if (webhook) {
+        await prisma.webhookEvent.update({
+          where: { id: webhook.id },
+          data: { processedAt: new Date(), processError: "chargeback payload missing id" },
+        });
+      }
+      log.warn({ webhookEventId }, "Chargeback job without id or flw_ref");
+      return;
     }
-    log.warn({ webhookEventId }, "Chargeback job without id or flw_ref");
-    return;
+    // /cb_add only has an id. One exact lookup, then stop if Flutterwave
+    // does not return that dispute.
+    lookedUp = true;
+    remote = await fetchChargeback(hint);
   }
 
-  const remote = await fetchChargeback(hint);
+  remote = await attachStoredCharge(remote);
+  if (!lookedUp && !remote.tx_ref && remote.transaction_id == null) {
+    const preview = await matchOrder(remote);
+    if (!preview) {
+      const hint = {
+        id: remote.id != null ? String(remote.id) : undefined,
+        flwRef: remote.flw_ref ? String(remote.flw_ref) : undefined,
+      };
+      if (hint.id || hint.flwRef) {
+        try {
+          const fetched = await fetchChargeback(hint);
+          const idOk = !hint.id || String(fetched.id) === hint.id;
+          const refOk = !hint.flwRef || fetched.flw_ref === hint.flwRef;
+          if (!idOk || !refOk) {
+            log.warn(
+              { flwId: hint.id, flwRef: hint.flwRef, got: fetched.id },
+              "Chargeback lookup returned a different dispute; leaving this one unmatched",
+            );
+          } else {
+            remote = await attachStoredCharge({
+              ...remote,
+              ...fetched,
+              id: hint.id ?? fetched.id,
+              flw_ref: remote.flw_ref ?? fetched.flw_ref,
+            });
+          }
+        } catch (err) {
+          if (!(err instanceof ChargebackLookupError)) throw err;
+          log.warn(
+            { err, flwId: hint.id, flwRef: hint.flwRef },
+            "Chargeback lookup was not an exact match; recording it unmatched",
+          );
+        }
+      }
+    }
+  }
+
   await applyRemoteChargeback(remote, webhook?.id ?? null);
 }
 
@@ -238,6 +289,150 @@ async function matchOrder(remote: FlwChargeback) {
     if (byFlw) return byFlw;
   }
   return null;
+}
+
+interface StoredCharge {
+  txRef: string | null;
+  flwRef: string | null;
+  transactionId: string | null;
+  paymentType: string | null;
+}
+
+/** Pull tx_ref / flw_ref / payment_type out of a stored charge.completed body. */
+export function readStoredCharge(payload: unknown): StoredCharge | null {
+  if (!payload || typeof payload !== "object") return null;
+  const data = (payload as { data?: unknown }).data;
+  if (!data || typeof data !== "object") return null;
+  const body = data as {
+    tx_ref?: unknown;
+    flw_ref?: unknown;
+    id?: unknown;
+    payment_type?: unknown;
+  };
+  const flwRef = typeof body.flw_ref === "string" && body.flw_ref ? body.flw_ref : null;
+  const txRef = typeof body.tx_ref === "string" && body.tx_ref ? body.tx_ref : null;
+  if (!flwRef && !txRef) return null;
+  return {
+    txRef,
+    flwRef,
+    transactionId: body.id != null ? String(body.id) : null,
+    paymentType: normalizePaymentType(body.payment_type),
+  };
+}
+
+function chargebackRecord(payload: unknown): FlwChargeback | null {
+  if (!payload || typeof payload !== "object") return null;
+  const body = payload as { data?: unknown };
+  const data = (body.data && typeof body.data === "object" ? body.data : body) as Record<
+    string,
+    unknown
+  >;
+  if (data.id == null || typeof data.status !== "string" || !data.status) return null;
+  return {
+    id: data.id as number | string,
+    amount: (data.amount as number | string | undefined) ?? 0,
+    status: data.status,
+    flw_ref: typeof data.flw_ref === "string" ? data.flw_ref : undefined,
+    stage: typeof data.stage === "string" ? data.stage : undefined,
+    comment: typeof data.comment === "string" ? data.comment : undefined,
+    due_date: typeof data.due_date === "string" ? data.due_date : undefined,
+    type: typeof data.type === "string" ? data.type : undefined,
+    created_at: typeof data.created_at === "string" ? data.created_at : undefined,
+    transaction_id: data.transaction_id as number | string | undefined,
+    tx_ref: typeof data.tx_ref === "string" ? data.tx_ref : undefined,
+  };
+}
+
+/**
+ * Orders opened before flw_ref was stored can still be matched from the
+ * charge.completed webhook we already saved. No Flutterwave call.
+ */
+async function findStoredChargeByFlwRef(flwRef: string): Promise<StoredCharge | null> {
+  const hook = await prisma.webhookEvent.findFirst({
+    where: {
+      event: "charge.completed",
+      payload: { path: ["data", "flw_ref"], equals: flwRef },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+  if (!hook) return null;
+  const stored = readStoredCharge(hook.payload);
+  if (!stored) return null;
+  return { ...stored, txRef: stored.txRef ?? hook.txRef };
+}
+
+async function backfillOrderPayment(
+  txRef: string,
+  fields: { flwRef?: string | null; paymentType?: string | null; transactionId?: string | null },
+): Promise<boolean> {
+  const order = await prisma.order.findFirst({ where: { paymentReference: txRef } });
+  if (!order) return false;
+  const data: { flwRef?: string; paymentType?: string; flwTransactionId?: string } = {};
+  if (!order.flwRef && fields.flwRef) data.flwRef = fields.flwRef;
+  if (!order.paymentType && fields.paymentType) data.paymentType = fields.paymentType;
+  if (!order.flwTransactionId && fields.transactionId) data.flwTransactionId = fields.transactionId;
+  if (Object.keys(data).length === 0) return false;
+  await prisma.order.update({ where: { id: order.id }, data });
+  return true;
+}
+
+async function attachStoredCharge(remote: FlwChargeback): Promise<FlwChargeback> {
+  let next = remote;
+  if (next.flw_ref && !next.tx_ref && next.transaction_id == null) {
+    const byRef = await prisma.order.findFirst({ where: { flwRef: String(next.flw_ref) } });
+    if (byRef?.paymentReference) {
+      next = {
+        ...next,
+        tx_ref: byRef.paymentReference,
+        transaction_id: byRef.flwTransactionId ?? undefined,
+      };
+    } else {
+      const stored = await findStoredChargeByFlwRef(String(next.flw_ref));
+      if (stored?.txRef) {
+        next = {
+          ...next,
+          tx_ref: stored.txRef,
+          transaction_id: next.transaction_id ?? stored.transactionId ?? undefined,
+          flw_ref: next.flw_ref ?? stored.flwRef ?? undefined,
+        };
+        await backfillOrderPayment(stored.txRef, {
+          flwRef: next.flw_ref,
+          paymentType: stored.paymentType,
+          transactionId: stored.transactionId,
+        });
+      }
+    }
+  } else if (next.tx_ref) {
+    await backfillOrderPayment(String(next.tx_ref), {
+      flwRef: next.flw_ref,
+      transactionId: next.transaction_id != null ? String(next.transaction_id) : null,
+    });
+  }
+  return next;
+}
+
+/**
+ * One-off fill of orders.flw_ref and payment_type from charge.completed
+ * payloads already in webhook_events. Database only.
+ */
+export async function backfillOrdersFromStoredCharges(): Promise<number> {
+  const hooks = await prisma.webhookEvent.findMany({
+    where: { event: "charge.completed", txRef: { not: null } },
+    select: { txRef: true, payload: true },
+  });
+  let updated = 0;
+  for (const hook of hooks) {
+    const stored = readStoredCharge(hook.payload);
+    const txRef = stored?.txRef ?? hook.txRef;
+    if (!txRef) continue;
+    const wrote = await backfillOrderPayment(txRef, {
+      flwRef: stored?.flwRef,
+      paymentType: stored?.paymentType,
+      transactionId: stored?.transactionId,
+    });
+    if (wrote) updated += 1;
+  }
+  return updated;
 }
 
 function chargebackWrite(
@@ -630,9 +825,27 @@ export async function linkChargeback(
     },
   });
 
-  const remote = row.flwRef
-    ? await fetchChargeback({ flwRef: row.flwRef, id: flwId })
-    : await fetchChargeback({ id: flwId });
+  let remote: FlwChargeback;
+  try {
+    remote = row.flwRef
+      ? await fetchChargeback({ flwRef: row.flwRef, id: flwId })
+      : await fetchChargeback({ id: flwId });
+  } catch (err) {
+    if (!(err instanceof ChargebackLookupError)) throw err;
+    remote = chargebackRecord(row.payload) ?? {
+      id: flwId,
+      amount: row.amountKobo != null ? Number(row.amountKobo) / 100 : 0,
+      status: row.status,
+      flw_ref: row.flwRef ?? undefined,
+      tx_ref: row.txRef ?? order.paymentReference ?? undefined,
+      stage: row.stage ?? undefined,
+    };
+  }
+  remote = await attachStoredCharge({
+    ...remote,
+    id: flwId,
+    tx_ref: remote.tx_ref ?? order.paymentReference ?? undefined,
+  });
   await applyRemoteChargeback(remote, null);
 }
 
@@ -651,7 +864,7 @@ export async function acceptChargeback(
       "This order was already refunded. Decline the chargeback and attach proof of the refund. Accepting it can pay the customer twice.",
     );
   }
-  await respondToChargeback(flwId, { action: "accept", comment });
+  const returned = await respondToChargeback(flwId, { action: "accept", comment });
   await prisma.chargebackEvent.update({
     where: { id: row.id },
     data: {
@@ -671,8 +884,12 @@ export async function acceptChargeback(
       after: { flwId, comment },
     },
   });
-  const remote = await fetchChargeback({ id: flwId, flwRef: row.flwRef ?? undefined });
-  await applyRemoteChargeback(remote, null);
+  if (String(returned.id) !== flwId) {
+    throw new ChargebackError(
+      "Flutterwave accepted the dispute but returned a different chargeback. It was not booked.",
+    );
+  }
+  await applyRemoteChargeback(await attachStoredCharge(returned), null);
 }
 
 export async function declineChargeback(
@@ -686,7 +903,11 @@ export async function declineChargeback(
   }
   const row = await prisma.chargebackEvent.findUnique({ where: { flwId } });
   if (!row) throw new ChargebackError(`Chargeback ${flwId} not found.`);
-  await respondToChargeback(flwId, { action: "decline", comment, prooflink: proofUrl });
+  const returned = await respondToChargeback(flwId, {
+    action: "decline",
+    comment,
+    prooflink: proofUrl,
+  });
   await prisma.chargebackEvent.update({
     where: { id: row.id },
     data: {
@@ -707,8 +928,12 @@ export async function declineChargeback(
       after: { flwId, proofUrl, comment },
     },
   });
-  const remote = await fetchChargeback({ id: flwId, flwRef: row.flwRef ?? undefined });
-  await applyRemoteChargeback(remote, null);
+  if (String(returned.id) !== flwId) {
+    throw new ChargebackError(
+      "Flutterwave declined the dispute but returned a different chargeback. It was not booked.",
+    );
+  }
+  await applyRemoteChargeback(await attachStoredCharge(returned), null);
 }
 
 export async function unfreezeChargebackUser(

@@ -524,28 +524,59 @@ export async function listChargebacks(
   return { data: body.data ?? [], totalPages };
 }
 
+export class ChargebackLookupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ChargebackLookupError";
+  }
+}
+
+/**
+ * One list row that is exactly the chargeback we asked for.
+ * Zero hits or more than one hit is not a match. Never the first row.
+ */
+export function selectExactChargeback(
+  rows: FlwChargeback[],
+  hint: { id?: string; flwRef?: string },
+): FlwChargeback | null {
+  const id = hint.id?.trim() || undefined;
+  const flwRef = hint.flwRef?.trim() || undefined;
+  if (!id && !flwRef) return null;
+  const hits = rows.filter((row) => {
+    if (id && String(row.id) !== id) return false;
+    if (flwRef && row.flw_ref !== flwRef) return false;
+    return true;
+  });
+  return hits.length === 1 ? hits[0]! : null;
+}
+
 /**
  * Re-fetch one chargeback. The list endpoint is the documented way to read
  * `tx_ref` and `transaction_id`, which the webhook does not include.
+ * The row's id and flw_ref must equal the hint. A list that does not
+ * contain that row is a miss, not permission to use another dispute.
  */
 export async function fetchChargeback(hint: {
   id?: string;
   flwRef?: string;
 }): Promise<FlwChargeback> {
-  if (hint.flwRef) {
-    const page = await listChargebacks({ flw_ref: hint.flwRef });
-    const hit =
-      page.data.find((row) => row.flw_ref === hint.flwRef) ?? page.data[0];
+  const id = hint.id?.trim() || undefined;
+  const flwRef = hint.flwRef?.trim() || undefined;
+  if (!id && !flwRef) {
+    throw new ChargebackLookupError("FLW chargeback lookup needs an id or flw_ref");
+  }
+  if (flwRef) {
+    const page = await listChargebacks({ flw_ref: flwRef });
+    const hit = selectExactChargeback(page.data, { id, flwRef });
     if (hit) return hit;
   }
-  if (hint.id) {
-    const page = await listChargebacks({ id: hint.id });
-    const hit =
-      page.data.find((row) => String(row.id) === hint.id) ?? page.data[0];
+  if (id) {
+    const page = await listChargebacks({ id });
+    const hit = selectExactChargeback(page.data, { id, flwRef });
     if (hit) return hit;
   }
-  throw new Error(
-    `FLW chargeback not found (id=${hint.id ?? "-"} flw_ref=${hint.flwRef ?? "-"})`,
+  throw new ChargebackLookupError(
+    `FLW chargeback not found as an exact match (id=${id ?? "-"} flw_ref=${flwRef ?? "-"})`,
   );
 }
 

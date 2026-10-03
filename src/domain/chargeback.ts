@@ -200,6 +200,25 @@ export function decideCardOffer(input: CardOfferInput): {
   };
 }
 
+/**
+ * Paid card buys count toward the daily cap, and so do card checkouts that
+ * are still open. Counting only paymentType=card let someone open several
+ * card links before any of them was marked paid.
+ */
+export function countsTowardCardCap(order: {
+  paymentType: string | null;
+  cardAllowed: boolean;
+  status: string;
+}): boolean {
+  if (order.status === "CANCELLED" || order.status === "EXPIRED") return false;
+  if (order.paymentType === "card") return true;
+  return (
+    order.cardAllowed &&
+    !order.paymentType &&
+    (order.status === "AWAITING_PAYMENT" || order.status === "PAYMENT_RECEIVED")
+  );
+}
+
 export function cardDailyCapReached(args: {
   cardEnabledAt: Date | null;
   now: Date;

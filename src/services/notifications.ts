@@ -201,16 +201,75 @@ export async function notifyUserText(telegramId: string, text: string): Promise<
   await sendMessage(telegramId, text);
 }
 
+function adminDmIds(source: NodeJS.ProcessEnv = process.env): string[] {
+  return (source.ADMIN_TELEGRAM_IDS ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Group chat when ADMIN_ALERT_CHAT_ID is set, otherwise each
+ * ADMIN_TELEGRAM_IDS. A failed group send also falls back to those DMs.
+ * Chargeback pages use this directly so they still arrive before the payout
+ * PR's notifyAdmin rewrite is merged. notifyAdmin itself is unchanged.
+ */
+async function deliverAdminText(
+  text: string,
+  options?: { reply_markup?: unknown; parse_mode?: "HTML" },
+): Promise<void> {
+  const chatId = (process.env.ADMIN_ALERT_CHAT_ID ?? "").trim();
+  const adminIds = adminDmIds();
+  if (!chatId && adminIds.length === 0) {
+    log.error("admin alert has no destination");
+    return;
+  }
+
+  const extra =
+    options && (options.reply_markup || options.parse_mode) ? options : undefined;
+
+  if (chatId) {
+    const delivered = await trySend(chatId, text, extra);
+    if (delivered) return;
+    if (adminIds.length === 0) return;
+    log.warn({ chatId }, "Alert chat send failed; falling back to admin DMs");
+  }
+
+  for (const id of adminIds) {
+    await trySend(id, text, extra);
+  }
+}
+
+async function trySend(
+  chatId: string,
+  text: string,
+  options?: { reply_markup?: unknown; parse_mode?: "HTML" },
+): Promise<boolean> {
+  if (!_bot) {
+    log.warn("Bot not set, cannot send message");
+    return false;
+  }
+  try {
+    await _bot.api.sendMessage(chatId, text, options);
+    return true;
+  } catch (err) {
+    log.error({ err, chatId }, "Failed to send Telegram message");
+    return false;
+  }
+}
+
+/** Same "Admin Alert" wording as notifyAdmin, with the DM fallback above. */
+export async function notifyAdminReachable(message: string): Promise<void> {
+  await deliverAdminText(`Admin Alert\n\n${message}`);
+}
+
 /** Chargeback pages keep their own wording. They do not go through notifyAdmin. */
 export async function notifyChargebackAdmin(
   message: string,
-  options?: { replyMarkup?: unknown },
+  options?: { replyMarkup?: unknown; parseMode?: "HTML" },
 ): Promise<void> {
-  const env = process.env.ADMIN_ALERT_CHAT_ID;
-  if (!env) return;
-  await sendMessage(
-    env,
-    message,
-    options?.replyMarkup ? { reply_markup: options.replyMarkup } : undefined,
-  );
+  await deliverAdminText(message, {
+    reply_markup: options?.replyMarkup,
+    parse_mode: options?.parseMode,
+  });
 }

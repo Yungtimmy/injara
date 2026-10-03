@@ -121,8 +121,10 @@ const envSchema = z.object({
   CARD_PAYMENTS_ENABLED: z.string().default("true").transform((v) => v === "true"),
   FLW_PAYMENT_OPTIONS_DEFAULT: z.string().default("banktransfer, ussd"),
   FLW_PAYMENT_OPTIONS_CARD: z.string().default("card, banktransfer, ussd"),
-  // How often the worker asks Flutterwave for chargebacks. Live only.
-  CHARGEBACK_POLL_SEC: z.coerce.number().int().default(900),
+  // Optional chargeback safety poll. 0 (the default) is off: webhooks are
+  // the source of truth. A positive value is clamped to at least one day
+  // so it cannot burn the Fixie proxy quota. Live Flutterwave only.
+  CHARGEBACK_POLL_SEC: z.coerce.number().int().default(0),
   // Suggested unlock criteria (admin still decides). Volume is kobo.
   CARD_TRUST_MIN_ORDERS: z.coerce.number().int().default(3),
   CARD_TRUST_MIN_VOLUME_KOBO: z.coerce.number().int().default(3_000_000),

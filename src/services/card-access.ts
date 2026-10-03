@@ -2,6 +2,7 @@ import { getEnv } from "../config/env.js";
 import { prisma } from "../db/prisma.js";
 import {
   cardDailyCapReached,
+  countsTowardCardCap,
   cardEnabledUserMessage,
   CARD_REVOKED_USER_MESSAGE,
   decideCardOffer,
@@ -38,18 +39,32 @@ export async function resolveCardOffer(
       where: {
         userId: user.id,
         orderType: "BUY",
-        paymentType: "card",
-        status: { notIn: ["CANCELLED", "EXPIRED"] },
         createdAt: { gte: start },
+        status: { notIn: ["CANCELLED", "EXPIRED"] },
+        OR: [
+          { paymentType: "card" },
+          {
+            cardAllowed: true,
+            paymentType: null,
+            status: { in: ["AWAITING_PAYMENT", "PAYMENT_RECEIVED"] },
+          },
+        ],
       },
-      select: { ngnAmountKobo: true },
+      select: { ngnAmountKobo: true, paymentType: true, cardAllowed: true, status: true },
     });
-    const todayKobo = cardOrders.reduce((sum, order) => sum + BigInt(order.ngnAmountKobo), 0n);
+    const capped = cardOrders.filter((order) =>
+      countsTowardCardCap({
+        paymentType: order.paymentType,
+        cardAllowed: order.cardAllowed,
+        status: order.status,
+      }),
+    );
+    const todayKobo = capped.reduce((sum, order) => sum + BigInt(order.ngnAmountKobo), 0n);
     overCardCap = cardDailyCapReached({
       cardEnabledAt: user.cardEnabledAt,
       now: new Date(),
       windowDays: env.NEW_CARD_USER_WINDOW_DAYS,
-      todayCardCount: cardOrders.length,
+      todayCardCount: capped.length,
       todayCardKobo: todayKobo,
       nextPayableKobo,
       maxCount: env.NEW_CARD_USER_DAILY_COUNT,

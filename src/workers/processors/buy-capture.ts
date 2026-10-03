@@ -2,7 +2,7 @@ import { prisma } from "../../db/prisma.js";
 import { postTx } from "../../services/ledger.js";
 import { childLogger } from "../../utils/logger.js";
 import { decideCardGuard, readPaymentType } from "../../domain/chargeback.js";
-import { notifyAdmin } from "../../services/notifications.js";
+import { notifyAdminReachable } from "../../services/notifications.js";
 
 const log = childLogger({ processor: "buy-capture" });
 
@@ -37,6 +37,11 @@ export async function confirmBuyCharge(
   },
   capture: BuyCaptureInput,
 ): Promise<"confirmed" | "held" | "skipped"> {
+  // payment_type comes from data we already have: the verify response the
+  // webhook (or the charge sweeper) just fetched, then the stored
+  // charge.completed row. Neither step calls Flutterwave again. If both
+  // omit the field we hold the buy. A second verify would spend a Fixie
+  // request and would not fill a field the first response left out.
   let paymentType = readPaymentType(
     { payment_type: capture.paymentType },
     capture.paymentMeta,
@@ -126,7 +131,7 @@ export async function confirmBuyCharge(
       { orderId: order.id, publicId: order.publicId, reason },
       "Card guard held the buy; NGN booked, INJ not sent",
     );
-    await notifyAdmin(
+    await notifyAdminReachable(
       [
         `Card guard: ${order.publicId}`,
         `Reason: ${reason}`,

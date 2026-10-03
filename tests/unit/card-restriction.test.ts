@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { loadEnv } from "../../src/config/env.js";
 import {
+  countsTowardCardCap,
   decideCardGuard,
   decideCardOffer,
   heldCardInj,
@@ -16,6 +17,7 @@ describe("new-user card restriction", () => {
   it("keeps card off the default checkout for a user who has not been unlocked", () => {
     const env = loadEnv(base);
     expect(env.CARD_PAYMENTS_ENABLED).toBe(true);
+    expect(env.CHARGEBACK_POLL_SEC).toBe(0);
     expect(env.FLW_PAYMENT_OPTIONS_DEFAULT).toBe("banktransfer, ussd");
     expect(env.FLW_PAYMENT_OPTIONS_CARD).toBe("card, banktransfer, ussd");
 
@@ -147,5 +149,29 @@ describe("new-user card restriction", () => {
       trustedAfterOrders: 5,
     });
     expect(off.heldBase).toBe(0n);
+  });
+
+  it("counts an open card checkout toward the daily cap before it is paid", () => {
+    expect(
+      countsTowardCardCap({
+        paymentType: null,
+        cardAllowed: true,
+        status: "AWAITING_PAYMENT",
+      }),
+    ).toBe(true);
+    expect(
+      countsTowardCardCap({
+        paymentType: "card",
+        cardAllowed: true,
+        status: "COMPLETED",
+      }),
+    ).toBe(true);
+    expect(
+      countsTowardCardCap({
+        paymentType: "bank_transfer",
+        cardAllowed: false,
+        status: "COMPLETED",
+      }),
+    ).toBe(false);
   });
 });
