@@ -2,7 +2,7 @@ import { prisma } from "../../db/prisma.js";
 import { initiateTransfer, getTransferByReference } from "../../services/flutterwave.js";
 import { refreshTreasuryNgnBestEffort } from "../../services/treasury.js";
 import { decryptAccountNumber } from "../../services/banking.js";
-import { koboToNgnString, sellPayoutFromOrder } from "../../domain/money.js";
+import { koboToNgnString, savedNgnBalanceAfterPayout, sellPayoutFromOrder } from "../../domain/money.js";
 import { FLW_PAYOUT_FEE_KOBO } from "../../config/constants.js";
 import { postTx } from "../../services/ledger.js";
 import { childLogger } from "../../utils/logger.js";
@@ -202,11 +202,26 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
   // treasury row lock routinely exceed it on a pooled Postgres (Supabase),
   // aborting with P2028 and rolling the whole completion back — which is how
   // payouts end up stuck in PENDING even after FLW has sent the money.
+  let completed = false;
   await prisma.$transaction(async (tx) => {
-    await tx.payout.update({
-      where: { id: payoutId },
+    // One winner. A webhook and the worker can both observe a non-successful
+    // payout and call this; the second must not debit the saved balance again.
+    const claimed = await tx.payout.updateMany({
+      where: { id: payoutId, status: { not: "SUCCESSFUL" } },
       data: { status: "SUCCESSFUL" },
     });
+    if (claimed.count === 0) {
+      log.info({ orderId: order.id, payoutId }, "Payout already completed; skipping");
+      return;
+    }
+    completed = true;
+
+    const payoutRow = await tx.payout.findUnique({ where: { id: payoutId } });
+    // amountKobo is what Flutterwave was asked to send. The transfer fee
+    // stays in the wallet debit even though the user does not receive it.
+    const trackedPayoutKobo = payoutRow
+      ? BigInt(payoutRow.amountKobo)
+      : sellPayoutFromOrder(order, FLW_PAYOUT_FEE_KOBO);
 
     await tx.order.update({
       where: { id: order.id },
@@ -287,9 +302,26 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
           "reservedNgnKobo below expected value at payout; clamping to zero",
         );
       }
+      const balance = BigInt(treasury.flwAvailableNgnKobo);
+      const walletDebitKobo = trackedPayoutKobo + FLW_PAYOUT_FEE_KOBO;
+      const newBalance = savedNgnBalanceAfterPayout(
+        balance,
+        trackedPayoutKobo,
+        FLW_PAYOUT_FEE_KOBO,
+      );
+      if (balance < walletDebitKobo) {
+        log.warn(
+          {
+            orderId: order.id,
+            balance: balance.toString(),
+            debit: walletDebitKobo.toString(),
+          },
+          "flwAvailableNgnKobo below payout debit; clamping to zero",
+        );
+      }
       await tx.treasuryState.update({
         where: { id: 1 },
-        data: { reservedNgnKobo: newReserved },
+        data: { reservedNgnKobo: newReserved, flwAvailableNgnKobo: newBalance },
       });
     }
 
@@ -300,6 +332,8 @@ async function completePayout(order: any, payoutId: string): Promise<void> {
       },
     });
   }, { timeout: 30_000, maxWait: 10_000 });
+
+  if (!completed) return;
 
   log.info(
     { orderId: order.id, publicId: order.publicId },

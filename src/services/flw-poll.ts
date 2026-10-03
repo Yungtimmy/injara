@@ -28,6 +28,31 @@ export function ngnBalanceSyncDue(
   return nowMs - lastAttemptMs >= intervalSec * 1000;
 }
 
+/** Background balance syncs in a row before an admin alert. */
+export const NGN_SYNC_FAILURES_BEFORE_ALERT = 3;
+
+/** Minimum gap between those alerts. The failure streak is not reset by the alert. */
+export const NGN_SYNC_FAILURE_ALERT_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * True when the balance sync has failed `threshold` times in a row and the
+ * previous alert (if any) is outside the cooldown.
+ */
+export function ngnSyncFailureAlertDue(input: {
+  consecutiveFailures: number;
+  lastAlertMs: number | null;
+  nowMs: number;
+  cooldownMs: number;
+  threshold?: number;
+}): boolean {
+  const threshold = input.threshold ?? NGN_SYNC_FAILURES_BEFORE_ALERT;
+  if (!Number.isFinite(input.consecutiveFailures) || input.consecutiveFailures < threshold) {
+    return false;
+  }
+  if (input.lastAlertMs === null) return true;
+  return input.nowMs - input.lastAlertMs >= input.cooldownMs;
+}
+
 export type ChargeVerifyDecision = "verify" | "disabled" | "window-closed" | "too-early" | "backoff";
 
 /**

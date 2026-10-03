@@ -1,5 +1,10 @@
 import { syncTreasuryInj, syncTreasuryNgn } from "../services/treasury.js";
-import { ngnBalanceApiEnabled, ngnBalanceSyncDue } from "../services/flw-poll.js";
+import {
+  NGN_SYNC_FAILURE_ALERT_COOLDOWN_MS,
+  ngnBalanceApiEnabled,
+  ngnBalanceSyncDue,
+  ngnSyncFailureAlertDue,
+} from "../services/flw-poll.js";
 import { checkNgnPoolAlert } from "../services/ngn-pool-alert.js";
 import { checkReservedStuckAlert } from "../services/reserved-stuck-alert.js";
 import { notifyAdmin } from "../services/notifications.js";
@@ -13,6 +18,8 @@ export async function runTreasurySyncer(): Promise<void> {
   // balance read is gated separately so it does not run every pass.
   const LOOP_MS = 60_000;
   let lastNgnSyncAttemptMs: number | null = null;
+  let consecutiveNgnSyncFailures = 0;
+  let lastNgnSyncFailureAlertMs: number | null = null;
 
   log.info(
     { ngnBalanceSyncSec: getEnv().FLW_NGN_BALANCE_SYNC_SEC },
@@ -41,9 +48,33 @@ export async function runTreasurySyncer(): Promise<void> {
       lastNgnSyncAttemptMs = nowMs;
       try {
         await syncTreasuryNgn();
+        consecutiveNgnSyncFailures = 0;
         log.debug("Treasury NGN balance synced from FLW");
       } catch (err) {
-        log.error({ err }, "Treasury NGN sync error");
+        consecutiveNgnSyncFailures += 1;
+        log.error({ err, consecutiveNgnSyncFailures }, "Treasury NGN sync error");
+        if (
+          ngnSyncFailureAlertDue({
+            consecutiveFailures: consecutiveNgnSyncFailures,
+            lastAlertMs: lastNgnSyncFailureAlertMs,
+            nowMs,
+            cooldownMs: NGN_SYNC_FAILURE_ALERT_COOLDOWN_MS,
+          })
+        ) {
+          lastNgnSyncFailureAlertMs = nowMs;
+          try {
+            await notifyAdmin(
+              [
+                "NGN balance sync is failing",
+                "",
+                `The Flutterwave NGN balance check has failed ${consecutiveNgnSyncFailures} times in a row.`,
+                "Sell quotes keep using the saved balance until a sync succeeds, so it may be stale.",
+              ].join("\n"),
+            );
+          } catch (alertErr) {
+            log.error({ err: alertErr }, "NGN balance sync alert failed");
+          }
+        }
       }
     }
 

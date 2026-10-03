@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  NGN_SYNC_FAILURE_ALERT_COOLDOWN_MS,
+  NGN_SYNC_FAILURES_BEFORE_ALERT,
   chargeVerifyDecision,
   ngnBalanceApiEnabled,
   ngnBalanceSyncDue,
+  ngnSyncFailureAlertDue,
 } from "../../src/services/flw-poll.js";
 
 const MONTH_MS = 30 * 24 * 60 * 60 * 1000;
@@ -147,5 +150,45 @@ describe("chargeVerifyDecision", () => {
         intervalSec: 0,
       }),
     ).toBe("disabled");
+  });
+});
+
+describe("ngnSyncFailureAlertDue", () => {
+  const cooldownMs = NGN_SYNC_FAILURE_ALERT_COOLDOWN_MS;
+
+  it("alerts on the third consecutive failure, then respects the cooldown", () => {
+    expect(NGN_SYNC_FAILURES_BEFORE_ALERT).toBe(3);
+    expect(
+      ngnSyncFailureAlertDue({
+        consecutiveFailures: 2,
+        lastAlertMs: null,
+        nowMs: 1_000,
+        cooldownMs,
+      }),
+    ).toBe(false);
+    expect(
+      ngnSyncFailureAlertDue({
+        consecutiveFailures: 3,
+        lastAlertMs: null,
+        nowMs: 1_000,
+        cooldownMs,
+      }),
+    ).toBe(true);
+    expect(
+      ngnSyncFailureAlertDue({
+        consecutiveFailures: 4,
+        lastAlertMs: 1_000,
+        nowMs: 1_000 + cooldownMs - 1,
+        cooldownMs,
+      }),
+    ).toBe(false);
+    expect(
+      ngnSyncFailureAlertDue({
+        consecutiveFailures: 4,
+        lastAlertMs: 1_000,
+        nowMs: 1_000 + cooldownMs,
+        cooldownMs,
+      }),
+    ).toBe(true);
   });
 });

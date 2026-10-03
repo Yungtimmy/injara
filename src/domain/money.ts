@@ -86,6 +86,23 @@ export function sellPayoutFromOrder(
   return BigInt(order.ngnAmountKobo) - BigInt(order.feeKobo) - flwFeeKobo;
 }
 
+/**
+ * Saved Flutterwave wallet after a successful payout. The debit is the amount
+ * sent to the user plus the transfer fee Flutterwave keeps. Never negative:
+ * a stale cache can already be below the debit, and the next balance sync
+ * replaces this figure.
+ */
+export function savedNgnBalanceAfterPayout(
+  currentKobo: bigint,
+  payoutKobo: bigint,
+  flwFeeKobo: bigint,
+): bigint {
+  const current = currentKobo > 0n ? currentKobo : 0n;
+  const debit = payoutKobo + flwFeeKobo;
+  if (debit <= 0n) return current;
+  return current > debit ? current - debit : 0n;
+}
+
 export function flwAmountToKobo(amount: string | number): NgnKobo {
   const s = typeof amount === "number" ? new Decimal(amount).toFixed(2) : amount;
   return ngnHumanToKobo(s);
