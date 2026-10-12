@@ -3,6 +3,32 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+/** Keep this list aligned with COMMIT_ENV_KEYS in scripts/write-build-info.mjs. */
+export const COMMIT_ENV_KEYS = [
+  "GIT_COMMIT",
+  "SOURCE_COMMIT",
+  "SOURCE_VERSION",
+  "COMMIT_SHA",
+  "PXXL_COMMIT",
+  "PXXL_GIT_COMMIT",
+  "PXXL_COMMIT_SHA",
+  "PXXL_GIT_COMMIT_SHA",
+  "PXXL_GIT_SHA",
+] as const;
+
+export function commitFromEnvironment(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  for (const key of COMMIT_ENV_KEYS) {
+    const value = env[key]?.trim();
+    if (value && value !== "unknown") return value;
+  }
+  for (const [key, raw] of Object.entries(env)) {
+    if (!key.startsWith("PXXL_") || !key.includes("COMMIT") || key.includes("MESSAGE")) continue;
+    const value = raw?.trim();
+    if (value && value !== "unknown") return value;
+  }
+  return undefined;
+}
+
 export function resolveGitCommit(sources: {
   bakedCommit?: string | undefined;
   envCommit?: string | undefined;
@@ -45,11 +71,11 @@ function readGitHead(): string | undefined {
   }
 }
 
-/** Commit baked at build time, else GIT_COMMIT / SOURCE_COMMIT, else git. */
+/** Commit baked at build time, else a commit env var, else git, else "unknown". */
 export function readGitCommit(): string {
   return resolveGitCommit({
     bakedCommit: readBakedCommit(),
-    envCommit: process.env.GIT_COMMIT || process.env.SOURCE_COMMIT,
+    envCommit: commitFromEnvironment(),
     gitCommit: readGitHead(),
   });
 }

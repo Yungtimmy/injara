@@ -17,7 +17,18 @@ RUN npm ci --include=dev --no-audit --no-fund
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 COPY scripts ./scripts
-COPY .git ./.git
+# PXXL's build context has no .git directory (the default ignore drops it).
+# Do not COPY .git. A commit build-arg or env var is recorded when one is
+# set; otherwise the build writes "unknown" and still succeeds.
+ARG GIT_COMMIT
+ARG SOURCE_COMMIT
+ARG SOURCE_VERSION
+ARG COMMIT_SHA
+ARG PXXL_COMMIT
+ARG PXXL_GIT_COMMIT
+ARG PXXL_COMMIT_SHA
+ARG PXXL_GIT_COMMIT_SHA
+ARG PXXL_GIT_SHA
 RUN npm run build && node scripts/prune-runtime.mjs
 
 FROM node:22-slim AS runtime
