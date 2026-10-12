@@ -1,25 +1,31 @@
 import { describe, expect, it } from "vitest";
-import { withPrismaConnectionLimit } from "../../src/db/pool.js";
+import { pgPoolConfig } from "../../src/db/pool.js";
 
-describe("withPrismaConnectionLimit", () => {
-  it("appends a cap when the url has no query", () => {
-    expect(withPrismaConnectionLimit("postgresql://injara:injara@localhost:5432/injara")).toBe(
-      "postgresql://injara:injara@localhost:5432/injara?connection_limit=5",
-    );
+describe("pgPoolConfig", () => {
+  it("caps the pool at 5 when the url has no query", () => {
+    expect(pgPoolConfig("postgresql://injara:injara@localhost:5432/injara")).toEqual({
+      connectionString: "postgresql://injara:injara@localhost:5432/injara",
+      max: 5,
+      schema: undefined,
+    });
   });
 
-  it("appends with an ampersand when a query is already present", () => {
-    expect(
-      withPrismaConnectionLimit("postgresql://localhost/injara?schema=public"),
-    ).toBe("postgresql://localhost/injara?schema=public&connection_limit=5");
+  it("strips Prisma-only parameters and keeps the schema name", () => {
+    expect(pgPoolConfig("postgresql://localhost/injara?schema=public")).toEqual({
+      connectionString: "postgresql://localhost/injara",
+      max: 5,
+      schema: "public",
+    });
   });
 
-  it("keeps an explicit connection_limit", () => {
-    const url = "postgresql://localhost/injara?connection_limit=1&schema=public";
-    expect(withPrismaConnectionLimit(url)).toBe(url);
+  it("keeps an explicit connection_limit as the pool size", () => {
+    const config = pgPoolConfig("postgresql://localhost/injara?connection_limit=1&schema=public");
+    expect(config.max).toBe(1);
+    expect(config.schema).toBe("public");
+    expect(config.connectionString).not.toContain("connection_limit");
   });
 
   it("leaves an empty url empty", () => {
-    expect(withPrismaConnectionLimit("")).toBe("");
+    expect(pgPoolConfig("")).toEqual({ connectionString: "", max: 5, schema: undefined });
   });
 });

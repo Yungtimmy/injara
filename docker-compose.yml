@@ -35,6 +35,8 @@ services:
       DATABASE_URL: postgresql://injara:injara@postgres:5432/injara?schema=public
       REDIS_URL: redis://redis:6379
       TELEGRAM_MODE: polling
+      LD_PRELOAD: libjemalloc.so.2
+      MALLOC_CONF: narenas:2,dirty_decay_ms:0,muzzy_decay_ms:0
     ports:
       - "3000:3000"
     depends_on:
@@ -42,7 +44,7 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-    command: ["node", "--max-old-space-size=256", "dist/index.js"]
+    command: ["node", "--max-old-space-size=96", "dist/index.js"]
 
   worker:
     build: .
@@ -52,12 +54,14 @@ services:
       WORKER_SEND_ENABLED: "true"
       DATABASE_URL: postgresql://injara:injara@postgres:5432/injara?schema=public
       REDIS_URL: redis://redis:6379
+      LD_PRELOAD: libjemalloc.so.2
+      MALLOC_CONF: narenas:2,dirty_decay_ms:0,muzzy_decay_ms:0
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    command: ["node", "--max-old-space-size=256", "dist/index.js"]
+    command: ["node", "--max-old-space-size=96", "dist/index.js"]
 
 volumes:
   pgdata:

@@ -2,7 +2,7 @@ version = 1
 
 # Same repo, two services (injara and injaraworker). PROCESS_ROLE is set per
 # service in the PXXL dashboard, not here. The heap flag is on the start
-# command so it wins over an older NODE_OPTIONS=--max-old-space-size=384.
+# command so it wins over an older NODE_OPTIONS=--max-old-space-size=160.
 
 [build]
 language = "javascript"
@@ -13,19 +13,21 @@ nodeVersion = "22"
 port = 3000
 installCommand = "npm ci --include=dev --no-audit --no-fund"
 buildCommand = "npm run build && node scripts/prune-runtime.mjs"
-startCommand = "node --max-old-space-size=256 dist/index.js"
+startCommand = "node --max-old-space-size=96 dist/index.js"
 
 [env]
 NODE_ENV = "production"
-NODE_OPTIONS = "--max-old-space-size=256"
+NODE_OPTIONS = "--max-old-space-size=96"
+LD_PRELOAD = "libjemalloc.so.2"
+MALLOC_CONF = "narenas:2,dirty_decay_ms:0,muzzy_decay_ms:0"
 
 [packages]
-runtime = ["openssl"]
+runtime = ["openssl", "libjemalloc2"]
 
 [services.injara]
-startCommand = "node --max-old-space-size=256 dist/index.js"
+startCommand = "node --max-old-space-size=96 dist/index.js"
 port = 3000
 
 [services.injaraworker]
-startCommand = "node --max-old-space-size=256 dist/index.js"
+startCommand = "node --max-old-space-size=96 dist/index.js"
 port = 3000
