@@ -82,11 +82,19 @@ describe("startMemoryLogger", () => {
     expect(lines[0]).toMatchObject({ role: "app" });
     expect(typeof lines[0]?.rss).toBe("number");
     expect(typeof lines[0]?.heapUsed).toBe("number");
+    expect(typeof lines[0]?.heapTotal).toBe("number");
+    expect(typeof lines[0]?.external).toBe("number");
+    expect(typeof lines[0]?.arrayBuffers).toBe("number");
+    expect(typeof lines[0]?.threads).toBe("number");
+    expect(typeof lines[0]?.jemalloc).toBe("boolean");
     expect(lines[0]?.rss).toBeGreaterThan(0);
     expect(lines[0]?.heapUsed).toBeGreaterThan(0);
+    expect(lines[0]?.threads).toBeGreaterThan(0);
     const sample = memorySample();
     expect(sample.rss).toBeGreaterThan(0);
     expect(sample.heapUsed).toBeGreaterThan(0);
+    expect(sample.threads).toBeGreaterThan(0);
+    expect(typeof sample.jemalloc).toBe("boolean");
   });
 });
 

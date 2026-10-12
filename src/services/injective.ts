@@ -4,7 +4,6 @@ import { childLogger } from "../utils/logger.js";
 
 const log = childLogger({ service: "injective" });
 
-let _bankApi: any = null;
 let _authApi: any = null;
 let _explorerApi: any = null;
 let _privateKey: any = null;
@@ -19,56 +18,72 @@ function getEndpoints() {
   return getNetworkEndpoints(getNetwork());
 }
 
-async function lazyInit() {
-  if (_bankApi) return;
-
-  const [{ ChainGrpcBankApi, ChainRestAuthApi }, { IndexerGrpcExplorerApi }, { PrivateKey }] =
-    await Promise.all([
-      import("./injective-sdk.js").then((sdk) => sdk.loadChainSdk()),
-      import("./injective-sdk.js").then((sdk) => sdk.loadIndexerSdk()),
-      import("./injective-sdk.js").then((sdk) => sdk.loadAccountsSdk()),
-    ]);
-  const endpoints = getEndpoints();
-
-  _bankApi = new ChainGrpcBankApi(endpoints.grpc);
-  _authApi = new ChainRestAuthApi(endpoints.rest);
-  _explorerApi = new IndexerGrpcExplorerApi(endpoints.indexer);
-
-  const env = getEnv();
-  if (env.TREASURY_PRIVATE_KEY) {
-    _privateKey = PrivateKey.fromHex(env.TREASURY_PRIVATE_KEY);
-    _treasuryAddress = env.TREASURY_INJ_ADDRESS;
-
-    const derivedAddress = _privateKey.toBech32();
-    if (derivedAddress !== _treasuryAddress) {
-      throw new Error(
-        `Treasury address mismatch: env=${_treasuryAddress}, derived=${derivedAddress}`,
-      );
-    }
-  }
-
-  log.info(
-    { network: env.INJECTIVE_NETWORK, treasury: _treasuryAddress },
-    "Injective client initialized",
-  );
+function lcdBase(): string {
+  return String(getEndpoints().rest ?? "").replace(/\/$/, "");
 }
 
+/**
+ * LCD `by_denom` body. The amount is the same base-unit string the gRPC
+ * bank query returned (`{"denom":"inj","amount":"..."}`). A missing amount
+ * is a failed read: callers keep the last saved balance instead of writing 0.
+ */
+export function injAmountFromBankRest(body: unknown): string {
+  const amount = (body as { balance?: { amount?: unknown } } | null)?.balance?.amount;
+  if (typeof amount !== "string" || !/^\d+$/.test(amount)) {
+    throw new Error("bank balance response missing amount");
+  }
+  return amount;
+}
+
+/**
+ * The chain client barrel commits tens of MB of heap just by being imported.
+ * Balance polls use the LCD, which returns the same base-unit string.
+ */
 export async function getBankBalance(address: string): Promise<string> {
-  await lazyInit();
-  const balance = await _bankApi.fetchBalance({
-    accountAddress: address,
-    denom: "inj",
-  });
-  // ChainGrpcBankApi (pinned 1.20.34) returns `{ denom, amount }` where amount
-  // is the base-unit string. Some other shapes nest it as `{ amount: { amount } }`.
-  const amount = balance?.amount;
-  if (typeof amount === "string") return amount;
-  return amount?.amount ?? "0";
+  const rest = lcdBase();
+  if (!rest) throw new Error("Missing LCD endpoint");
+  const url = `${rest}/cosmos/bank/v1beta1/balances/${encodeURIComponent(address)}/by_denom?denom=inj`;
+  const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  if (!response.ok) throw new Error(`bank balance HTTP ${response.status}`);
+  return injAmountFromBankRest(await response.json());
 }
 
 export async function getTreasuryBalance(): Promise<string> {
-  await lazyInit();
-  return getBankBalance(_treasuryAddress);
+  return getBankBalance(getEnv().TREASURY_INJ_ADDRESS);
+}
+
+/** Signer plus the auth REST client. Loaded on the first broadcast, not on polls. */
+async function ensureBroadcastClient(): Promise<void> {
+  const env = getEnv();
+  if (!_privateKey) {
+    if (!env.TREASURY_PRIVATE_KEY) throw new Error("TREASURY_PRIVATE_KEY is not set");
+    const { PrivateKey } = await import("./injective-sdk.js").then((sdk) => sdk.loadAccountsSdk());
+    const privateKey = PrivateKey.fromHex(env.TREASURY_PRIVATE_KEY);
+    const derivedAddress = privateKey.toBech32();
+    if (derivedAddress !== env.TREASURY_INJ_ADDRESS) {
+      throw new Error(
+        `Treasury address mismatch: env=${env.TREASURY_INJ_ADDRESS}, derived=${derivedAddress}`,
+      );
+    }
+    _privateKey = privateKey;
+    _treasuryAddress = env.TREASURY_INJ_ADDRESS;
+    log.info(
+      { network: env.INJECTIVE_NETWORK, treasury: _treasuryAddress },
+      "Injective signer initialized",
+    );
+  }
+  if (!_authApi) {
+    const { ChainRestAuthApi } = await import("./injective-sdk.js").then((sdk) => sdk.loadChainSdk());
+    _authApi = new ChainRestAuthApi(getEndpoints().rest);
+  }
+}
+
+async function ensureExplorer(): Promise<void> {
+  if (_explorerApi) return;
+  const { IndexerGrpcExplorerApi } = await import("./injective-sdk.js").then((sdk) =>
+    sdk.loadIndexerSdk(),
+  );
+  _explorerApi = new IndexerGrpcExplorerApi(getEndpoints().indexer);
 }
 
 export interface IncomingTx {
@@ -86,7 +101,7 @@ export async function searchByMemo(
   memo: string,
   minHeight?: number,
 ): Promise<IncomingTx[]> {
-  await lazyInit();
+  const treasuryAddress = getEnv().TREASURY_INJ_ADDRESS;
   const endpoints = getEndpoints();
   const tmBase = ((endpoints as any).tm ?? (endpoints as any).rpc ?? "").replace(/\/$/, "");
   const rest = ((endpoints as any).rest ?? "").replace(/\/$/, "");
@@ -99,8 +114,8 @@ export async function searchByMemo(
   // and match the memo client-side. The per-hash LCD endpoint decodes the raw
   // tx and does not depend on the broken indexer query service.
   const queries = [
-    `transfer.recipient='${_treasuryAddress}'`,
-    `transfer.sender='${_treasuryAddress}'`,
+    `transfer.recipient='${treasuryAddress}'`,
+    `transfer.sender='${treasuryAddress}'`,
   ];
   if (minHeight) queries.push(`tx.height>=${minHeight}`);
 
@@ -173,7 +188,6 @@ function incomingTxFromLcdTx(body: any, resp: any): IncomingTx | null {
 }
 
 export async function getLatestHeight(): Promise<bigint> {
-  await lazyInit();
   const endpoints = getEndpoints();
   const response = await fetch(`${(endpoints as any).rest}/cosmos/base/tendermint/v1beta1/blocks/latest`, {
     signal: AbortSignal.timeout(10_000),
@@ -189,7 +203,7 @@ export async function broadcastMsgSend(args: {
   amountBase: string;
   memo: string;
 }): Promise<{ txHash: string; height?: bigint; code: number }> {
-  await lazyInit();
+  await ensureBroadcastClient();
 
   const [{ MsgSend }, { MsgBroadcasterWithPk, TxClient, createTransaction }] = await Promise.all([
     import("./injective-sdk.js").then((sdk) => sdk.loadModulesSdk()),
@@ -253,7 +267,7 @@ export async function broadcastMsgSend(args: {
 export async function fetchTxByHash(
   txHash: string,
 ): Promise<{ code: number; height: bigint } | null> {
-  await lazyInit();
+  await ensureExplorer();
   try {
     const tx = await _explorerApi.fetchTxByHash({ txHash });
     return {

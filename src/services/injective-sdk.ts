@@ -1,8 +1,9 @@
 /**
  * Subpath imports of @injectivelabs/sdk-ts. The package root pulls the
  * indexer websocket stack, abacus, and every message type into the process.
- * Balance reads only need the chain and indexer clients; broadcasts load
- * the tx modules the first time a send actually happens.
+ * The chain and indexer barrels are themselves large: importing either one
+ * commits tens of MB of heap. Balance and height polls stay on the LCD.
+ * Broadcasts and tx lookups load a barrel the first time they run.
  */
 
 export function loadChainSdk() {
