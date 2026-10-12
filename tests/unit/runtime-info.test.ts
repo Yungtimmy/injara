@@ -1,5 +1,9 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveGitCommit } from "../../src/runtime/commit.js";
+import { COMMIT_ENV_KEYS, commitFromEnvironment, resolveGitCommit } from "../../src/runtime/commit.js";
+import { COMMIT_ENV_KEYS as scriptEnvKeys, resolveBuildCommit } from "../../scripts/write-build-info.mjs";
 import { memorySample, startMemoryLogger } from "../../src/runtime/memory.js";
 import { wholeNumericToBigInt } from "../../src/domain/money.js";
 
@@ -21,6 +25,42 @@ describe("resolveGitCommit", () => {
   it("falls through to git, then unknown", () => {
     expect(resolveGitCommit({ gitCommit: "from-git" })).toBe("from-git");
     expect(resolveGitCommit({})).toBe("unknown");
+  });
+});
+
+describe("commitFromEnvironment", () => {
+  it("reads the same names the build script reads", () => {
+    expect([...scriptEnvKeys]).toEqual([...COMMIT_ENV_KEYS]);
+  });
+
+  it("uses GIT_COMMIT, SOURCE_COMMIT, or a PXXL commit variable", () => {
+    expect(commitFromEnvironment({ GIT_COMMIT: " from-git-env " })).toBe("from-git-env");
+    expect(commitFromEnvironment({ SOURCE_COMMIT: "source" })).toBe("source");
+    expect(commitFromEnvironment({ PXXL_GIT_COMMIT_SHA: "pxxl-sha" })).toBe("pxxl-sha");
+    expect(commitFromEnvironment({ PXXL_DEPLOYMENT_COMMIT: "deployed" })).toBe("deployed");
+  });
+
+  it("ignores blank, unknown, and commit messages", () => {
+    expect(commitFromEnvironment({ GIT_COMMIT: "  ", SOURCE_COMMIT: "unknown" })).toBeUndefined();
+    expect(commitFromEnvironment({ PXXL_COMMIT_MESSAGE: "ship it" })).toBeUndefined();
+  });
+});
+
+describe("resolveBuildCommit", () => {
+  it("prefers an env or build-arg commit and does not need git", () => {
+    expect(resolveBuildCommit({ GIT_COMMIT: "abc123" })).toBe("abc123");
+    expect(resolveBuildCommit({ SOURCE_COMMIT: "def456" })).toBe("def456");
+  });
+
+  it("returns unknown when the context has no commit and no git metadata", () => {
+    const dir = mkdtempSync(join(tmpdir(), "injara-build-info-"));
+    const previous = process.cwd();
+    process.chdir(dir);
+    try {
+      expect(resolveBuildCommit({})).toBe("unknown");
+    } finally {
+      process.chdir(previous);
+    }
   });
 });
 
