@@ -57,8 +57,8 @@ export async function getUserPrivateKey(userId: string) {
   const accounts = await (wallet as any).getAccountsWithPrivkeys();
   const privHex = Buffer.from(accounts[0].privkey).toString("hex");
 
-  const sdk = await import("@injectivelabs/sdk-ts");
-  const privateKey = sdk.PrivateKey.fromHex(privHex);
+  const { PrivateKey } = await import("./injective-sdk.js").then((sdk) => sdk.loadAccountsSdk());
+  const privateKey = PrivateKey.fromHex(privHex);
   const derived = privateKey.toBech32();
   if (derived !== user.injAddress) {
     log.error(
@@ -134,13 +134,16 @@ export async function quoteWithdraw(
 
 async function getNetworkContext() {
   const env = getEnv();
-  const sdk = await import("@injectivelabs/sdk-ts");
-  const networks = await import("@injectivelabs/networks");
+  const [{ MsgSend }, { MsgBroadcasterWithPk }, networks] = await Promise.all([
+    import("./injective-sdk.js").then((sdk) => sdk.loadModulesSdk()),
+    import("./injective-sdk.js").then((sdk) => sdk.loadTxSdk()),
+    import("@injectivelabs/networks"),
+  ]);
   const { Network } = networks;
   const network =
     env.INJECTIVE_NETWORK === "mainnet" ? Network.Mainnet : Network.Testnet;
   const endpoints = networks.getNetworkEndpoints(network);
-  return { env, sdk, network, endpoints };
+  return { env, MsgSend, MsgBroadcasterWithPk, network, endpoints };
 }
 
 /**
@@ -165,7 +168,7 @@ export async function executeWithdraw(
   const privateKey = await getUserPrivateKey(userId);
   const fromAddress = privateKey.toBech32();
 
-  const { env, sdk, network, endpoints } = await getNetworkContext();
+  const { env, MsgSend, MsgBroadcasterWithPk, network, endpoints } = await getNetworkContext();
 
   // Re-check balance immediately before broadcast (could have changed).
   const freshBalance = await getBankBalance(fromAddress);
@@ -178,18 +181,18 @@ export async function executeWithdraw(
 
   // Two-leg tx: amount → destination, fee → treasury (so the fee is real
   // revenue rather than an accidental tip to the recipient).
-  const amountMsg = sdk.MsgSend.fromJSON({
+  const amountMsg = MsgSend.fromJSON({
     amount: { denom: "inj", amount: quote.amountBase },
     srcInjectiveAddress: fromAddress,
     dstInjectiveAddress: toAddress,
   });
-  const feeMsg = sdk.MsgSend.fromJSON({
+  const feeMsg = MsgSend.fromJSON({
     amount: { denom: "inj", amount: quote.feeBase },
     srcInjectiveAddress: fromAddress,
     dstInjectiveAddress: env.TREASURY_INJ_ADDRESS,
   });
 
-  const broadcaster = new sdk.MsgBroadcasterWithPk({
+  const broadcaster = new MsgBroadcasterWithPk({
     network,
     privateKey,
     endpoints,
@@ -245,7 +248,7 @@ export async function pullSellDeposit(
   const privateKey = await getUserPrivateKey(userId);
   const fromAddress = privateKey.toBech32();
 
-  const { sdk, network, endpoints } = await getNetworkContext();
+  const { MsgSend, MsgBroadcasterWithPk, network, endpoints } = await getNetworkContext();
 
   const balance = await getBankBalance(fromAddress);
   // The user's wallet also pays tx gas (~0.0005 INJ); require a little headroom
@@ -258,13 +261,13 @@ export async function pullSellDeposit(
     );
   }
 
-  const msg = sdk.MsgSend.fromJSON({
+  const msg = MsgSend.fromJSON({
     amount: { denom: "inj", amount: injAmountBase },
     srcInjectiveAddress: fromAddress,
     dstInjectiveAddress: treasuryAddress,
   });
 
-  const broadcaster = new sdk.MsgBroadcasterWithPk({
+  const broadcaster = new MsgBroadcasterWithPk({
     network,
     privateKey,
     endpoints,

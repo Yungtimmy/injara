@@ -1,23 +1,41 @@
-FROM node:22-slim
+# Build tools (TypeScript, Prisma CLI) stay in this stage. The runtime
+# stage copies the compiled app and a pruned node_modules.
+FROM node:22-slim AS build
 WORKDIR /app
 
 # Prisma needs a detectable OpenSSL (bookworm ships libssl3 but detection
 # can fail, defaulting to a 1.1.x engine that fails at runtime).
-RUN apt-get update -y && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 
-# Deps first for layer caching. prisma/ is needed because postinstall
-# runs `prisma generate`. --include=dev guarantees tsc is installed even
-# if the builder injects NODE_ENV=production.
+# --include=dev guarantees tsc is installed even if the builder injects
+# NODE_ENV=production. prisma/ is needed because postinstall runs
+# `prisma generate`.
 COPY package.json package-lock.json ./
 COPY prisma ./prisma
 RUN npm ci --include=dev --no-audit --no-fund
 
-# Source + compile
-COPY . .
-RUN npm run build
+COPY tsconfig.json tsconfig.build.json ./
+COPY src ./src
+COPY scripts ./scripts
+COPY .git ./.git
+RUN npm run build && node scripts/prune-runtime.mjs
+
+FROM node:22-slim AS runtime
+WORKDIR /app
+RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production
+# Leaves room under the 512 MB container limit for the Prisma query engine,
+# which lives outside the V8 heap. A 384 MB cap was still OOM-killed (137).
+# The CLI flag below wins if the platform also sets NODE_OPTIONS.
+ENV NODE_OPTIONS=--max-old-space-size=256
+
+COPY --from=build /app/package.json /app/package-lock.json ./
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/prisma ./prisma
+
 EXPOSE 3000
-# Role (app or worker) is selected by PROCESS_ROLE env var at runtime,
-# so the same image serves both services on Pxxl.
-CMD ["node", "dist/index.js"]
+# Role (app or worker) is selected by PROCESS_ROLE at runtime, so the same
+# image serves both services on PXXL.
+CMD ["node", "--max-old-space-size=256", "dist/index.js"]

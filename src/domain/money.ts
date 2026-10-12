@@ -188,3 +188,18 @@ export function divBase(a: InjBase, b: InjBase): InjBase {
   if (divisor === 0n) throw new Error("division by zero");
   return (parseInjBase(a) / divisor).toString();
 }
+
+/**
+ * Postgres `numeric` text ("123" or "123.000") to an integer bigint.
+ * A non-zero fraction is rejected so a rounded sum cannot look exact.
+ */
+export function wholeNumericToBigInt(value: string): bigint {
+  const trimmed = value.trim();
+  const match = /^([+-]?\d+)(?:\.(\d+))?$/.exec(trimmed);
+  if (!match) throw new Error("Invalid numeric amount");
+  const fraction = match[2];
+  if (fraction && /[^0]/.test(fraction)) {
+    throw new Error("Numeric amount is not a whole number");
+  }
+  return BigInt(match[1]!);
+}

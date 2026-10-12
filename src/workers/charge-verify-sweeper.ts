@@ -39,6 +39,18 @@ export async function runChargeVerifySweeper(): Promise<void> {
       const flwConfigured = env.FLW_ENV === "live" && !!env.FLW_SECRET_KEY;
 
       if (flwConfigured && env.CHARGE_VERIFY_INTERVAL_SEC > 0) {
+        // Prune against every awaiting order, not the 50-row page. A page
+        // miss used to drop the backoff and could also leave finished ids
+        // behind only until they rotated out.
+        const active = await prisma.order.findMany({
+          where: { orderType: "BUY", status: "AWAITING_PAYMENT" },
+          select: { id: true },
+        });
+        const activeIds = new Set(active.map((order) => order.id));
+        for (const id of lastCheckedAtMs.keys()) {
+          if (!activeIds.has(id)) lastCheckedAtMs.delete(id);
+        }
+
         const orders = await prisma.order.findMany({
           where: { orderType: "BUY", status: "AWAITING_PAYMENT" },
           orderBy: { createdAt: "asc" },
@@ -46,10 +58,6 @@ export async function runChargeVerifySweeper(): Promise<void> {
         });
 
         const nowMs = Date.now();
-        const activeIds = new Set(orders.map((order) => order.id));
-        for (const id of lastCheckedAtMs.keys()) {
-          if (!activeIds.has(id)) lastCheckedAtMs.delete(id);
-        }
 
         const { verifyByReference } = await import("../services/flutterwave.js");
 

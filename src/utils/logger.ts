@@ -1,13 +1,14 @@
 import pino from "pino";
 
-const level = process.env.LOG_LEVEL ?? (process.env.NODE_ENV === "production" ? "info" : "debug");
+// Pretty logs need pino-pretty, which is a devDependency and is not in the
+// production image. Anything other than an explicit development env (including
+// an unset NODE_ENV on a PaaS) stays on JSON logs.
+const pretty = process.env.NODE_ENV === "development";
+const level = process.env.LOG_LEVEL ?? (pretty ? "debug" : "info");
 
 export const logger = pino({
   level,
-  transport:
-    process.env.NODE_ENV !== "production"
-      ? { target: "pino-pretty", options: { colorize: true } }
-      : undefined,
+  transport: pretty ? { target: "pino-pretty", options: { colorize: true } } : undefined,
   redact: {
     paths: [
       "password",

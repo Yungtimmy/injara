@@ -22,16 +22,21 @@ function getEndpoints() {
 async function lazyInit() {
   if (_bankApi) return;
 
-  const sdk = await import("@injectivelabs/sdk-ts");
+  const [{ ChainGrpcBankApi, ChainRestAuthApi }, { IndexerGrpcExplorerApi }, { PrivateKey }] =
+    await Promise.all([
+      import("./injective-sdk.js").then((sdk) => sdk.loadChainSdk()),
+      import("./injective-sdk.js").then((sdk) => sdk.loadIndexerSdk()),
+      import("./injective-sdk.js").then((sdk) => sdk.loadAccountsSdk()),
+    ]);
   const endpoints = getEndpoints();
 
-  _bankApi = new sdk.ChainGrpcBankApi(endpoints.grpc);
-  _authApi = new sdk.ChainRestAuthApi(endpoints.rest);
-  _explorerApi = new sdk.IndexerGrpcExplorerApi(endpoints.indexer);
+  _bankApi = new ChainGrpcBankApi(endpoints.grpc);
+  _authApi = new ChainRestAuthApi(endpoints.rest);
+  _explorerApi = new IndexerGrpcExplorerApi(endpoints.indexer);
 
   const env = getEnv();
   if (env.TREASURY_PRIVATE_KEY) {
-    _privateKey = sdk.PrivateKey.fromHex(env.TREASURY_PRIVATE_KEY);
+    _privateKey = PrivateKey.fromHex(env.TREASURY_PRIVATE_KEY);
     _treasuryAddress = env.TREASURY_INJ_ADDRESS;
 
     const derivedAddress = _privateKey.toBech32();
@@ -186,12 +191,14 @@ export async function broadcastMsgSend(args: {
 }): Promise<{ txHash: string; height?: bigint; code: number }> {
   await lazyInit();
 
-  const sdk = await import("@injectivelabs/sdk-ts");
-  const networks = await import("@injectivelabs/networks");
+  const [{ MsgSend }, { MsgBroadcasterWithPk, TxClient, createTransaction }] = await Promise.all([
+    import("./injective-sdk.js").then((sdk) => sdk.loadModulesSdk()),
+    import("./injective-sdk.js").then((sdk) => sdk.loadTxSdk()),
+  ]);
 
   const env = getEnv();
   const network = env.INJECTIVE_NETWORK === "mainnet" ? Network.Mainnet : Network.Testnet;
-  const endpoints = networks.getNetworkEndpoints(network);
+  const endpoints = getNetworkEndpoints(network);
 
   const accountDetails = await _authApi.fetchAccount(_treasuryAddress);
 
@@ -200,7 +207,7 @@ export async function broadcastMsgSend(args: {
     amount: args.amountBase,
   };
 
-  const msg = sdk.MsgSend.fromJSON({
+  const msg = MsgSend.fromJSON({
     amount: amountInChain,
     srcInjectiveAddress: _treasuryAddress,
     dstInjectiveAddress: args.to,
@@ -208,7 +215,7 @@ export async function broadcastMsgSend(args: {
 
   const pubKey = _privateKey.toPublicKey().toBase64();
 
-  const { txRaw } = sdk.createTransaction({
+  const { txRaw } = createTransaction({
     message: msg,
     memo: args.memo,
     fee: {
@@ -221,9 +228,9 @@ export async function broadcastMsgSend(args: {
     accountNumber: accountDetails.account?.accountNumber ?? 0,
   });
 
-  const preHash = sdk.TxClient.hash(txRaw);
+  const preHash = TxClient.hash(txRaw);
 
-  const broadcaster = new sdk.MsgBroadcasterWithPk({
+  const broadcaster = new MsgBroadcasterWithPk({
     network,
     privateKey: _privateKey,
     endpoints,

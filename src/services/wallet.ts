@@ -1,5 +1,3 @@
-import { DirectSecp256k1HdWallet } from "@cosmjs/proto-signing";
-import { stringToPath } from "@cosmjs/crypto";
 import { getEnv, type Env } from "../config/env.js";
 import { prisma } from "../db/prisma.js";
 import { childLogger } from "../utils/logger.js";
@@ -59,6 +57,12 @@ export async function generateUserWallet(): Promise<UserWallet> {
   const mnemonic = resolveMasterMnemonic(env);
 
   const index = await getNextWalletIndex();
+  // cosmjs is only needed while deriving a new wallet. Loading it at import
+  // time kept the HD stack resident in every process that touched this module.
+  const [{ DirectSecp256k1HdWallet }, { stringToPath }] = await Promise.all([
+    import("@cosmjs/proto-signing"),
+    import("@cosmjs/crypto"),
+  ]);
   const hdPath = stringToPath(`${HD_PREFIX}${index}`);
 
   const wallet = await DirectSecp256k1HdWallet.fromMnemonic(
@@ -78,8 +82,8 @@ export async function generateUserWallet(): Promise<UserWallet> {
   const accounts = await (wallet as any).getAccountsWithPrivkeys();
   const privHex = Buffer.from(accounts[0].privkey).toString("hex");
 
-  const sdk = await import("@injectivelabs/sdk-ts");
-  const address = sdk.PrivateKey.fromHex(privHex).toBech32();
+  const { PrivateKey } = await import("./injective-sdk.js").then((sdk) => sdk.loadAccountsSdk());
+  const address = PrivateKey.fromHex(privHex).toBech32();
 
   log.info({ walletIndex: index, address }, "Generated user wallet");
 

@@ -30,23 +30,36 @@ export async function runPaymentWindowSweeper(): Promise<void> {
   while (true) {
     try {
       const env = getEnv();
-      const orders = await prisma.order.findMany({
+      // Ids only: the failure map must forget orders that left this status,
+      // including ones that are not in the due batch below.
+      const active = await prisma.order.findMany({
         where: {
           orderType: "BUY",
           status: { in: ["AWAITING_PAYMENT", "PAYMENT_RECEIVED"] },
           paymentWindowEndsAt: { not: null },
         },
-        // notifyOrderExpired reads order.user.telegramId. Without this include
-        // Prisma omits the relation and the expiry message throws.
-        include: { user: true },
+        select: { id: true },
       });
-
-      // Prune failure-budget entries for orders that left the windowed set
-      // (confirmed/expired by another path) so the map cannot grow unbounded.
-      const activeIds = new Set(orders.map((o: { id: string }) => o.id));
+      const activeIds = new Set(active.map((order) => order.id));
       for (const id of verifyFailures.keys()) {
         if (!activeIds.has(id)) verifyFailures.delete(id);
       }
+
+      // Only windows that have already ended, and only a batch. Loading every
+      // open buy (with its user row) on each tick grows with the open book.
+      // The oldest windows go first; the rest are picked up on the next tick.
+      const orders = await prisma.order.findMany({
+        where: {
+          orderType: "BUY",
+          status: { in: ["AWAITING_PAYMENT", "PAYMENT_RECEIVED"] },
+          paymentWindowEndsAt: { lte: new Date() },
+        },
+        // notifyOrderExpired reads order.user.telegramId. Without this include
+        // Prisma omits the relation and the expiry message throws.
+        include: { user: true },
+        orderBy: { paymentWindowEndsAt: "asc" },
+        take: 40,
+      });
 
       for (const order of orders) {
         await processOrder(order, env);
