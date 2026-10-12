@@ -1,6 +1,6 @@
 import type { MyContext } from "./bot.js";
 import { prisma } from "../db/prisma.js";
-import { injBaseToHuman, koboToNgnString, sellPayoutFromOrder } from "../domain/money.js";
+import { injBaseToHuman, koboToNgnString, sellPayoutFromOrder, wholeNumericToBigInt } from "../domain/money.js";
 import { FLW_PAYOUT_FEE_KOBO } from "../config/constants.js";
 import { mainMenu } from "./menus.js";
 import { isAdmin } from "./admin/utils.js";
@@ -423,31 +423,46 @@ async function buildUsersStats(): Promise<string> {
     prisma.user.count({ where: { createdAt: { gte: weekAgo } } }),
   ]);
 
-  // Deep per-user stats: order counts and NGN volume per user.
+  // Per-user counts come from groupBy so a busy user does not pull every
+  // order row into the bot process.
   const perUser = await prisma.user.findMany({
     take: 15,
     orderBy: { createdAt: "desc" },
     include: {
       _count: { select: { orders: true, bankAccounts: true } },
-      orders: { select: { ngnAmountKobo: true, orderType: true, status: true } },
       riskFlags: { where: { active: true }, take: 3 },
     },
   });
+  const userIds = perUser.map((user) => user.id);
+  const grouped = userIds.length
+    ? await prisma.order.groupBy({
+        by: ["userId", "orderType", "status"],
+        where: { userId: { in: userIds } },
+        _count: { _all: true },
+        _sum: { ngnAmountKobo: true },
+      })
+    : [];
 
   const lines = perUser.map((u) => {
-    const completed = u.orders.filter((o) => o.status === "COMPLETED");
+    const rows = grouped.filter((row) => row.userId === u.id);
+    const completed = rows.filter((row) => row.status === "COMPLETED");
     const volKobo = completed.reduce(
-      (acc, o) => acc + BigInt(o.ngnAmountKobo),
+      (acc, row) => acc + (row._sum.ngnAmountKobo ?? 0n),
       0n,
     );
-    const buys = u.orders.filter((o) => o.orderType === "BUY").length;
-    const sells = u.orders.filter((o) => o.orderType === "SELL").length;
+    const buys = rows
+      .filter((row) => row.orderType === "BUY")
+      .reduce((count, row) => count + row._count._all, 0);
+    const sells = rows
+      .filter((row) => row.orderType === "SELL")
+      .reduce((count, row) => count + row._count._all, 0);
+    const completedCount = completed.reduce((count, row) => count + row._count._all, 0);
     const flag = u.riskFlags.length > 0 ? " ⚠️" : "";
     const banned = u.isBanned ? " 🚫" : "";
     return (
       `${u.firstName ?? u.username ?? u.telegramId}${flag}${banned}\n` +
       `  TG: ${u.telegramId} | wallet: ${u.injAddress ? "✓" : "✗"} | banks: ${u._count.bankAccounts}\n` +
-      `  orders: ${u._count.orders} (B${buys}/S${sells}, ${completed.length} done) | vol: NGN ${koboToNgnString(volKobo)}`
+      `  orders: ${u._count.orders} (B${buys}/S${sells}, ${completedCount} done) | vol: NGN ${koboToNgnString(volKobo)}`
     );
   });
 
@@ -468,23 +483,24 @@ async function buildUsersStats(): Promise<string> {
 async function buildRevenueStats(): Promise<string> {
   // Revenue = actual FEES_NGN ledger postings (booked at payment capture /
   // payout time), NOT feeKobo summed over COMPLETED orders — a paid order
-  // stuck in PENDING/SENDING is still real revenue.
-  const entries = await prisma.ledgerEntry.findMany({
-    where: { account: "FEES_NGN", direction: "credit" },
-    select: { amountBase: true, createdAt: true },
-  });
-
+  // stuck in PENDING/SENDING is still real revenue. The sum stays in
+  // Postgres so the admin screen does not load every fee row.
   const now = Date.now();
-  let totalFees = 0n;
-  let fees24h = 0n;
-  let fees7d = 0n;
-  for (const e of entries) {
-    const amt = BigInt(e.amountBase);
-    totalFees += amt;
-    const ageMs = now - e.createdAt.getTime();
-    if (ageMs <= 24 * 3600 * 1000) fees24h += amt;
-    if (ageMs <= 7 * 24 * 3600 * 1000) fees7d += amt;
-  }
+  const dayAgo = new Date(now - 24 * 3600 * 1000);
+  const weekAgo = new Date(now - 7 * 24 * 3600 * 1000);
+  const rows = await prisma.$queryRaw<Array<{ total: string; day: string; week: string }>>`
+    SELECT
+      COALESCE(SUM(amount_base::numeric), 0)::text AS total,
+      COALESCE(SUM(amount_base::numeric) FILTER (WHERE created_at >= ${dayAgo}), 0)::text AS day,
+      COALESCE(SUM(amount_base::numeric) FILTER (WHERE created_at >= ${weekAgo}), 0)::text AS week
+    FROM ledger_entries
+    WHERE account::text = 'FEES_NGN'
+      AND direction::text = 'credit'
+  `;
+  const row = rows[0] ?? { total: "0", day: "0", week: "0" };
+  const totalFees = wholeNumericToBigInt(row.total);
+  const fees24h = wholeNumericToBigInt(row.day);
+  const fees7d = wholeNumericToBigInt(row.week);
 
   const completed = await prisma.order.count({ where: { status: "COMPLETED" } });
   const buys = await prisma.order.count({ where: { status: "COMPLETED", orderType: "BUY" } });

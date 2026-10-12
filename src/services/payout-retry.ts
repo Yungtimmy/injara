@@ -57,12 +57,21 @@ interface PendingRetry {
 
 const pendingRetries = new Map<number, PendingRetry>();
 
+function pruneExpiredPendingRetries(now: number): void {
+  for (const [adminTelegramId, pending] of pendingRetries) {
+    if (now - pending.createdAt > PAYOUT_RETRY_PLAN_TTL_MS) {
+      pendingRetries.delete(adminTelegramId);
+    }
+  }
+}
+
 export function stageRetryPlan(
   adminTelegramId: number,
   publicId: string,
   now = Date.now(),
   action: "retry" | "requeue" = "retry",
 ): void {
+  pruneExpiredPendingRetries(now);
   pendingRetries.set(adminTelegramId, { publicId, createdAt: now, action });
 }
 
