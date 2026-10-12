@@ -31,8 +31,9 @@ for (const rel of paths) {
   removed += 1;
 }
 
-// The Node library engine does not load these. They are multi-database wasm
-// copies and source maps, and they dominate @prisma/client on disk.
+// The client engine loads query_compiler_bg.wasm from the generated client.
+// The copies under @prisma/client/runtime are every other database, plus the
+// old native library engine. None of those are mapped at runtime.
 const runtimeDir = join(root, "node_modules/@prisma/client/runtime");
 if (existsSync(runtimeDir)) {
   for (const name of readdirSync(runtimeDir)) {
@@ -47,11 +48,16 @@ if (existsSync(runtimeDir)) {
 }
 
 const engine = join(root, "node_modules/.prisma/client");
-const engineFiles = existsSync(engine)
-  ? readdirSync(engine).filter((name) => name.startsWith("libquery_engine"))
-  : [];
-if (engineFiles.length === 0) {
-  console.error("prune-runtime: Prisma query engine is missing from node_modules/.prisma/client");
+if (existsSync(engine)) {
+  for (const name of readdirSync(engine)) {
+    if (!name.startsWith("libquery_engine")) continue;
+    rmSync(join(engine, name), { force: true });
+    removed += 1;
+  }
+}
+const compiler = join(engine, "query_compiler_bg.wasm");
+if (!existsSync(compiler)) {
+  console.error("prune-runtime: query_compiler_bg.wasm is missing from node_modules/.prisma/client");
   process.exit(1);
 }
 
@@ -67,4 +73,4 @@ function dirSize(path) {
 }
 
 const mb = (dirSize(join(root, "node_modules")) / (1024 * 1024)).toFixed(0);
-console.log(`prune-runtime: removed ${removed} paths; node_modules is ${mb} MB; engine ${engineFiles[0]}`);
+console.log(`prune-runtime: removed ${removed} paths; node_modules is ${mb} MB; query compiler wasm kept`);

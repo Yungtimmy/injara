@@ -33,13 +33,16 @@ RUN npm run build && node scripts/prune-runtime.mjs
 
 FROM node:22-slim AS runtime
 WORKDIR /app
-RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates libjemalloc2 && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production
-# Leaves room under the 512 MB container limit for the Prisma query engine,
-# which lives outside the V8 heap. A 384 MB cap was still OOM-killed (137).
-# The CLI flag below wins if the platform also sets NODE_OPTIONS.
-ENV NODE_OPTIONS=--max-old-space-size=256
+# PXXL kills the container at about 250 MB RSS. The live heap is ~65 MB;
+# a 160 MB cap still lets V8 commit enough that RSS crosses that line.
+# glibc keeps freed 8 KB slabs, so a payout's buffers never leave RSS.
+# jemalloc returns them. The CLI flag wins over an older NODE_OPTIONS.
+ENV NODE_OPTIONS=--max-old-space-size=96
+ENV LD_PRELOAD=libjemalloc.so.2
+ENV MALLOC_CONF=narenas:2,dirty_decay_ms:0,muzzy_decay_ms:0
 
 COPY --from=build /app/package.json /app/package-lock.json ./
 COPY --from=build /app/node_modules ./node_modules
@@ -49,4 +52,4 @@ COPY --from=build /app/prisma ./prisma
 EXPOSE 3000
 # Role (app or worker) is selected by PROCESS_ROLE at runtime, so the same
 # image serves both services on PXXL.
-CMD ["node", "--max-old-space-size=256", "dist/index.js"]
+CMD ["node", "--max-old-space-size=96", "dist/index.js"]

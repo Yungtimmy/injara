@@ -1,22 +1,39 @@
 /**
- * Cap Prisma's pool. The default is `num_cpus * 2 + 1`, and a container
- * often sees the host's CPU count, so a 512 MB service can open dozens of
- * connections inside the native query engine (outside the V8 heap).
- * Eight worker loops share this pool; extra queries wait instead of
- * opening another connection. A URL that already sets connection_limit
- * (Supabase pooler, for example) is left alone.
+ * Cap the Postgres pool. The Rust query engine used `connection_limit`
+ * (default `num_cpus * 2 + 1`). The pg driver does not understand that
+ * parameter, so it is read here and applied as `Pool.max`. A URL that
+ * already sets connection_limit is left at that size.
  */
 export const PRISMA_CONNECTION_LIMIT = 5;
 
-export function withPrismaConnectionLimit(
+const PRISMA_ONLY_PARAMS = [
+  "connection_limit",
+  "pool_timeout",
+  "socket_timeout",
+  "pgbouncer",
+  "statement_cache_size",
+  "schema",
+] as const;
+
+export type PgPoolConfig = {
+  connectionString: string;
+  max: number;
+  schema: string | undefined;
+};
+
+export function pgPoolConfig(
   databaseUrl: string,
-  limit: number = PRISMA_CONNECTION_LIMIT,
-): string {
-  if (!databaseUrl) return databaseUrl;
-  if (/(?:^|[?&])connection_limit=/.test(databaseUrl)) return databaseUrl;
+  defaultLimit: number = PRISMA_CONNECTION_LIMIT,
+): PgPoolConfig {
+  if (!databaseUrl) return { connectionString: databaseUrl, max: defaultLimit, schema: undefined };
   const hash = databaseUrl.indexOf("#");
-  const withoutHash = hash === -1 ? databaseUrl : databaseUrl.slice(0, hash);
   const fragment = hash === -1 ? "" : databaseUrl.slice(hash);
-  const join = withoutHash.includes("?") ? "&" : "?";
-  return `${withoutHash}${join}connection_limit=${limit}${fragment}`;
+  const withoutHash = hash === -1 ? databaseUrl : databaseUrl.slice(0, hash);
+  const url = new URL(withoutHash);
+  const explicit = url.searchParams.get("connection_limit");
+  const schema = url.searchParams.get("schema") ?? undefined;
+  let max = defaultLimit;
+  if (explicit && /^\d+$/.test(explicit) && Number(explicit) > 0) max = Number(explicit);
+  for (const key of PRISMA_ONLY_PARAMS) url.searchParams.delete(key);
+  return { connectionString: `${url.toString()}${fragment}`, max, schema };
 }
