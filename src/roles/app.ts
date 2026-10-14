@@ -38,16 +38,20 @@ export async function startApp(env: Env): Promise<void> {
 
   // Best-effort: publish the slash-command menu so Telegram autocompletes
   // /buy /sell /bank /orders /help in the client UI.
+  const commands = [
+    { command: "start", description: "Open Injara" },
+    { command: "buy", description: "Buy INJ" },
+    { command: "sell", description: "Sell INJ" },
+    { command: "bank", description: "Manage bank accounts" },
+    { command: "orders", description: "Recent orders" },
+    { command: "help", description: "How Injara works" },
+    { command: "cancel", description: "Cancel your open order" },
+  ];
+  if (env.REFERRALS_ENABLED) {
+    commands.splice(6, 0, { command: "referrals", description: "Referral link and balance" });
+  }
   await bot.api
-    .setMyCommands([
-      { command: "start", description: "Open Injara" },
-      { command: "buy", description: "Buy INJ" },
-      { command: "sell", description: "Sell INJ" },
-      { command: "bank", description: "Manage bank accounts" },
-      { command: "orders", description: "Recent orders" },
-      { command: "help", description: "How Injara works" },
-      { command: "cancel", description: "Cancel your open order" },
-    ])
+    .setMyCommands(commands)
     .catch((err: unknown) => log.warn({ err }, "setMyCommands failed (non-fatal)"));
 
   if (env.TELEGRAM_MODE === "polling") {

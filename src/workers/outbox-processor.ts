@@ -9,6 +9,7 @@ import {
 } from "../services/notifications.js";
 import { alertDeadLetteredJob } from "../services/dead-letter-alert.js";
 import { OUTBOX_MAX_ATTEMPTS } from "../config/constants.js";
+import { getEnv } from "../config/env.js";
 import { completePayoutFromWebhook } from "./processors/payout-ngn.js";
 
 const log = childLogger({ worker: "outbox" });
@@ -28,6 +29,16 @@ const HANDLERS: Record<string, (job: any) => Promise<void>> = {
   "process-flw-transfer": processFlwTransfer,
   "process-flw-chargeback": async (job) => {
     log.info({ jobId: job.id }, "Processing FLW chargeback");
+    if (!getEnv().REFERRALS_ENABLED) return;
+    const { voidReferralFromChargeback } = await import("../services/referrals.js");
+    await voidReferralFromChargeback(job.webhookEventId ?? null);
+  },
+  "accrue-referral": async (job) => {
+    if (!getEnv().REFERRALS_ENABLED) return;
+    const orderId = job.payload?.orderId;
+    if (typeof orderId !== "string" || !orderId) return;
+    const { accrueReferralForOrder } = await import("../services/referrals.js");
+    await accrueReferralForOrder(orderId);
   },
   "ignore-flw-unknown": async (job) => {
     log.info({ jobId: job.id }, "Ignoring unknown FLW webhook event");

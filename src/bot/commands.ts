@@ -46,4 +46,9 @@ export function registerSlashCommands(bot: Bot<MyContext>): void {
   bot.command("help", async (ctx) => {
     await replyHelp(ctx);
   });
+
+  bot.command("referrals", async (ctx) => {
+    const { replyReferrals } = await import("./referrals.js");
+    await replyReferrals(ctx);
+  });
 }

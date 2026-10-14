@@ -121,6 +121,14 @@ export function createBot(): Bot<MyContext> {
       }
 
       try {
+        const { recordFirstStart } = await import("../services/referrals.js");
+        const payload = typeof ctx.match === "string" ? ctx.match : "";
+        await recordFirstStart(user.id, payload);
+      } catch (err) {
+        log.error({ err }, "Failed to record referral start");
+      }
+
+      try {
         await assignWalletToUser(user.id);
       } catch (err) {
         log.error({ err }, "Failed to generate wallet");
@@ -344,6 +352,16 @@ export function createBot(): Bot<MyContext> {
       return ctx.reply("Not authorized.");
     }
     await ctx.reply("Admin Panel", { reply_markup: adminMenu() });
+  });
+
+  bot.command("referralfreeze", async (ctx) => {
+    const { applyFreeze } = await import("./referrals.js");
+    await applyFreeze(ctx, String(ctx.match ?? ""), true);
+  });
+
+  bot.command("referralunfreeze", async (ctx) => {
+    const { applyFreeze } = await import("./referrals.js");
+    await applyFreeze(ctx, String(ctx.match ?? ""), false);
   });
 
   // /buy /sell /bank /orders /help /withdraw — same flows as the menu buttons.

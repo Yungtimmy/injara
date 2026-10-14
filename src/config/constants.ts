@@ -71,6 +71,7 @@ export const SUPPORT_COMMANDS = [
   "history",
   "help",
   "support",
+  "referrals",
 ] as const;
 
 export const ADMIN_COMMANDS = [
@@ -86,6 +87,8 @@ export const ADMIN_COMMANDS = [
   "retry-send",
   "retry-payout",
   "match",
+  "referralfreeze",
+  "referralunfreeze",
 ] as const;
 
 export const ORDER_TYPE = {
@@ -123,4 +126,5 @@ export const OUTBOX_KIND = {
   IGNORE_FLW_UNKNOWN: "ignore-flw-unknown",
   SEND_INJ: "send-inj",
   PAYOUT_NGN: "payout-ngn",
+  ACCRUE_REFERRAL: "accrue-referral",
 } as const;

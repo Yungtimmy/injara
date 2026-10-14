@@ -84,6 +84,10 @@ export async function notifyBuyComplete(order: Order & { user: User }): Promise<
   await sendMessage(order.user.telegramId, msg);
 }
 
+export async function notifyReferralPaid(telegramId: string, text: string): Promise<void> {
+  await sendMessage(telegramId, text);
+}
+
 export async function notifySellComplete(order: Order & { user: User }): Promise<void> {
   const injHuman = injBaseToHuman(order.injAmountBase);
   // What actually landed in the user's bank account (net of fees).

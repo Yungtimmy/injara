@@ -47,6 +47,15 @@ function intEnv(defaultValue: number) {
   }, z.coerce.number().int());
 }
 
+/** Blank uses the default. A present value must be an integer inside [min, max]. */
+function boundedIntEnv(defaultValue: number, min: number, max: number) {
+  return z.preprocess((value) => {
+    if (value === undefined || value === null) return defaultValue;
+    const raw = String(value).trim();
+    return raw === "" ? defaultValue : raw;
+  }, z.coerce.number().int().min(min).max(max));
+}
+
 /**
  * Sweep Fixie cap. Blank, non-numeric, zero, negative, and absurdly large
  * values fall back to the default. They never mean "no limit".
@@ -179,6 +188,24 @@ const envSchema = z.object({
   BUY_ENABLED: z.string().default("true").transform((v) => v === "true"),
   SELL_ENABLED: z.string().default("true").transform((v) => v === "true"),
   DEPOSIT_MODE: z.enum(["memo", "hd"]).default("memo"),
+
+  // Referral rewards. Off until the migration has been applied and ops opts in.
+  // Blank is the default. "true" is the only value that turns the feature on.
+  REFERRALS_ENABLED: z.string().default("false").transform((v) => v === "true"),
+  // Share of Injara's fee (fee_kobo) credited to the referrer. 2000 = 20%.
+  REFERRAL_REWARD_BPS: boundedIntEnv(2000, 0, 10_000),
+  // How long after binding a referred user's completed trades still pay.
+  REFERRAL_WINDOW_MONTHS: boundedIntEnv(12, 1, 120),
+  // Minimum withdrawable reward balance. 100000 kobo = ₦1,000.
+  REFERRAL_MIN_WITHDRAW_KOBO: boundedIntEnv(100_000, 1, 1_000_000_000),
+  // Optional. When empty, /referrals asks Telegram for the bot username once.
+  TELEGRAM_BOT_USERNAME: z.preprocess(
+    blankToUndefined,
+    z
+      .string()
+      .regex(/^[A-Za-z][A-Za-z0-9_]{4,31}$/, "TELEGRAM_BOT_USERNAME must be a Telegram username")
+      .optional(),
+  ),
 });
 
 export type Env = z.infer<typeof envSchema>;

@@ -12,7 +12,18 @@ import { childLogger } from "../../utils/logger.js";
 
 const log = childLogger({ processor: "payout-ngn" });
 
+function referralsEnabled(): boolean {
+  return process.env.REFERRALS_ENABLED === "true";
+}
+
 export async function processPayoutNgn(job: any): Promise<void> {
+  const referralWithdrawalId = job.payload?.referralWithdrawalId;
+  if (typeof referralWithdrawalId === "string" && referralWithdrawalId && !job.payload?.orderId) {
+    const { processReferralWithdrawalPayout } = await import("./referral-payout.js");
+    await processReferralWithdrawalPayout(referralWithdrawalId);
+    return;
+  }
+
   const { orderId } = job.payload;
 
   const order = await prisma.order.findUniqueOrThrow({
@@ -216,11 +227,20 @@ export async function completePayoutFromWebhook(
   }
   const payout = matches[0];
   if (!payout) {
+    if (referralsEnabled()) {
+      const { completeReferralWithdrawalFromWebhook } = await import("./referral-payout.js");
+      return completeReferralWithdrawalFromWebhook(transferReference, status, flwTransferId);
+    }
     log.info(
       { transferReference, status },
       "Transfer webhook for unknown payout reference; ignoring",
     );
     return "ignored";
+  }
+
+  if (status.toLowerCase() === "reversed" && referralsEnabled()) {
+    const { voidReferralReward } = await import("../../services/referrals.js");
+    await voidReferralReward(payout.orderId, "reversed");
   }
 
   if (payout.status === "SUCCESSFUL") {
@@ -439,6 +459,15 @@ async function completePayout(order: any, payoutId: string): Promise<boolean> {
         payload: { orderId: order.id },
       },
     });
+
+    if (referralsEnabled()) {
+      await tx.outboxJob.create({
+        data: {
+          kind: "accrue-referral",
+          payload: { orderId: order.id },
+        },
+      });
+    }
     return {
       retryCount: payoutRow?.retryCount ?? 0,
       flutterwaveId: payoutRow?.flutterwaveId ?? null,
