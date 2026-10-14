@@ -68,6 +68,19 @@ enum LedgerDirection {
   credit
 }
 
+enum ReferralRewardStatus {
+  ACCRUED
+  VOIDED
+}
+
+enum ReferralWithdrawalStatus {
+  PENDING
+  PROCESSING
+  SUCCESSFUL
+  FAILED
+  REVERSED
+}
+
 model User {
   id            String    @id @default(cuid())
   telegramId    String    @unique @map("telegram_id")
@@ -81,6 +94,15 @@ model User {
   isBanned      Boolean   @default(false) @map("is_banned")
   riskScore     Int       @default(0) @map("risk_score")
   kycStatus     String    @default("none") @map("kyc_status")
+  /// Public code in the Telegram deep link `/start ref_<code>`. Allocated lazily.
+  referralCode     String?   @unique @map("referral_code")
+  /// Set once, on the user's first /start. Never updated afterwards.
+  referredByUserId String?   @map("referred_by_user_id")
+  referredAt       DateTime? @map("referred_at")
+  /// First /start, successful or not. Existing rows with a wallet count as already started.
+  startedAt        DateTime? @map("started_at")
+  /// While set, this referrer earns nothing new and cannot withdraw.
+  referralFrozenAt DateTime? @map("referral_frozen_at")
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
   orders        Order[]
@@ -88,7 +110,13 @@ model User {
   riskFlags     RiskFlag[]
   auditLogs     AuditLog[]
   supportTickets SupportTicket[]
+  referrer         User?  @relation("UserReferrals", fields: [referredByUserId], references: [id])
+  referredUsers    User[] @relation("UserReferrals")
+  referralRewards  ReferralReward[] @relation("ReferrerRewards")
+  referralRewardsAsReferee ReferralReward[] @relation("RefereeRewards")
+  referralWithdrawals ReferralWithdrawal[]
   @@index([injAddress])
+  @@index([referredByUserId])
   @@map("users")
 }
 
@@ -147,6 +175,7 @@ model Order {
   ledgerEntries        LedgerEntry[]
   webhookEvents        WebhookEvent[]
   chargebacks          ChargebackEvent[]
+  referralReward       ReferralReward?
 
   @@index([userId, createdAt])
   @@index([status, quoteExpiresAt])
@@ -236,6 +265,7 @@ model BankAccount {
   createdAt           DateTime @default(now()) @map("created_at")
   user                User     @relation(fields: [userId], references: [id])
   orders              Order[]
+  referralWithdrawals ReferralWithdrawal[]
   @@index([userId])
   @@index([accountNumberBlind])
   @@map("bank_accounts")
@@ -380,6 +410,58 @@ model ChainCursor {
   lastTxHash String?  @map("last_tx_hash")
   updatedAt  DateTime @updatedAt @map("updated_at")
   @@map("chain_cursors")
+}
+
+/// One row per order. The unique order id is what makes accrual idempotent.
+model ReferralReward {
+  id             String               @id @default(cuid())
+  orderId        String               @unique @map("order_id")
+  referrerId     String               @map("referrer_id")
+  referredUserId String               @map("referred_user_id")
+  orderType      OrderType            @map("order_type")
+  feeKobo        BigInt               @map("fee_kobo")
+  rewardKobo     BigInt               @map("reward_kobo")
+  rewardBps      Int                  @map("reward_bps")
+  status         ReferralRewardStatus @default(ACCRUED)
+  voidReason     String?              @map("void_reason")
+  voidedAt       DateTime?            @map("voided_at")
+  createdAt      DateTime             @default(now()) @map("created_at")
+
+  order        Order @relation(fields: [orderId], references: [id])
+  referrer     User  @relation("ReferrerRewards", fields: [referrerId], references: [id])
+  referredUser User  @relation("RefereeRewards", fields: [referredUserId], references: [id])
+
+  @@index([referrerId, status])
+  @@map("referral_rewards")
+}
+
+/// Naira paid out of a referrer's reward balance. Sent through the sell payout path.
+model ReferralWithdrawal {
+  id                   String                   @id @default(cuid())
+  publicId             String                   @unique @map("public_id")
+  referrerId           String                   @map("referrer_id")
+  bankAccountId        String                   @map("bank_account_id")
+  amountKobo           BigInt                   @map("amount_kobo")
+  flwFeeKobo           BigInt                   @map("flw_fee_kobo")
+  /// amountKobo + flwFeeKobo, reserved on the treasury row until the transfer settles.
+  reservedKobo         BigInt                   @map("reserved_kobo")
+  status               ReferralWithdrawalStatus
+  flutterwaveReference String                   @unique @map("flutterwave_reference")
+  flutterwaveId        String?                  @map("flutterwave_id")
+  failureReason        String?                  @map("failure_reason")
+  statusCheckedAt      DateTime?                @map("status_checked_at")
+  statusCheckAttempts  Int                      @default(0) @map("status_check_attempts")
+  statusCheckGaveUpAt  DateTime?                @map("status_check_gave_up_at")
+  createdAt            DateTime                 @default(now()) @map("created_at")
+  updatedAt            DateTime                 @updatedAt @map("updated_at")
+  completedAt          DateTime?                @map("completed_at")
+
+  referrer    User        @relation(fields: [referrerId], references: [id])
+  bankAccount BankAccount @relation(fields: [bankAccountId], references: [id])
+
+  @@index([referrerId, status])
+  @@index([status, createdAt])
+  @@map("referral_withdrawals")
 }
 
 /// Single-row state for the low NGN pool admin alert (cooldown persistence).

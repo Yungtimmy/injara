@@ -64,11 +64,35 @@ export async function alertDeadLetteredJob(
   );
 }
 
+function referralWithdrawalIdFromPayload(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const value = (payload as { referralWithdrawalId?: unknown }).referralWithdrawalId;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
 async function alertPayout(
   job: { id: string; kind: string; payload: unknown },
   errorMessage: string,
 ): Promise<void> {
+  const referralWithdrawalId = referralWithdrawalIdFromPayload(job.payload);
   const orderId = orderIdFromJobPayload(job.payload);
+  if (referralWithdrawalId && !orderId) {
+    const withdrawal = await prisma.referralWithdrawal.findUnique({
+      where: { id: referralWithdrawalId },
+      include: { referrer: { select: { username: true, firstName: true, telegramId: true } } },
+    });
+    const amount = withdrawal ? koboToNgnString(withdrawal.amountKobo) : "unknown";
+    const who = customerLabel(withdrawal?.referrer ?? null);
+    const name = withdrawal?.publicId ?? referralWithdrawalId;
+    await notifyAdmin(
+      `🚨 Referral withdrawal gave up: ${name} · NGN ${amount} · ${who} · error: ${errorMessage}. No new transfer was sent.`,
+    );
+    await rememberPayoutAlert(new Date()).catch((err) => {
+      log.error({ err, jobId: job.id }, "Failed to stamp payout alert cooldown");
+    });
+    return;
+  }
+
   const order = orderId
     ? await prisma.order.findUnique({ where: { id: orderId }, include: { user: true } })
     : null;

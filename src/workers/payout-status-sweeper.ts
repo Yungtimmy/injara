@@ -385,6 +385,10 @@ export async function runPayoutStatusSweeper(): Promise<void> {
         } else {
           try {
             await sweepStuckPayoutStatuses();
+            if (env.REFERRALS_ENABLED) {
+              const { sweepReferralWithdrawalStatuses } = await import("./processors/referral-payout.js");
+              await sweepReferralWithdrawalStatuses();
+            }
           } finally {
             await lock.release().catch((err) => {
               log.warn({ err }, "Failed to release payout status sweep lock");

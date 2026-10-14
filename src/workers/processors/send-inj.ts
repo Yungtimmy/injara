@@ -244,6 +244,15 @@ async function completeSend(
         payload: { orderId: order.id },
       },
     });
+
+    if (process.env.REFERRALS_ENABLED === "true") {
+      await tx.outboxJob.create({
+        data: {
+          kind: "accrue-referral",
+          payload: { orderId: order.id },
+        },
+      });
+    }
   });
 
   log.info(

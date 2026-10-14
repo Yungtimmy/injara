@@ -19,6 +19,9 @@ export async function handleCallbacks(ctx: MyContext): Promise<void> {
     await handleMenuCallback(ctx, data.slice(2));
   } else if (data.startsWith("q:")) {
     await handleQuoteCallback(ctx, data.slice(2));
+  } else if (data.startsWith("r:")) {
+    const { handleReferralCallback } = await import("./referrals.js");
+    await handleReferralCallback(ctx, data);
   } else if (data.startsWith("a:")) {
     await handleAdminCallback(ctx, data.slice(2));
   }
@@ -226,6 +229,7 @@ export async function replyRecentOrders(ctx: MyContext): Promise<void> {
 
 /** Help text, shared by the HELP menu button and the /help command. */
 export async function replyHelp(ctx: MyContext): Promise<void> {
+  const { getEnv } = await import("../config/env.js");
   const helpText = [
     "Injara Help",
     "",
@@ -250,6 +254,7 @@ export async function replyHelp(ctx: MyContext): Promise<void> {
     "/orders - recent orders",
     "/help - this message",
     "/cancel - cancel your open order",
+    ...(getEnv().REFERRALS_ENABLED ? ["/referrals - your link, earnings, and withdrawal"] : []),
     "",
     "Important:",
     "- No-KYC limit: NGN 100,000 per order/day",
@@ -299,6 +304,12 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
   ) {
     const { handlePayoutAdminCallback } = await import("./admin/payouts.js");
     await handlePayoutAdminCallback(ctx, action);
+    return;
+  }
+
+  if (action === "referrals" || action.startsWith("rfreeze:") || action.startsWith("runfreeze:")) {
+    const { handleReferralAdminCallback } = await import("./referrals.js");
+    await handleReferralAdminCallback(ctx, action);
     return;
   }
 

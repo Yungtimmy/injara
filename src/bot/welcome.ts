@@ -28,14 +28,19 @@ export async function sendWelcome(ctx: MyContext): Promise<void> {
     log.warn({ address: user.injAddress }, "Failed to fetch INJ balance");
   }
 
-  const welcomeMsg = [
+  const lines = [
     "Welcome to Injara!",
     "",
     `Address: <code>${user.injAddress}</code>`,
     `INJ Balance: ${injBalanceHuman} INJ`,
     "",
     "You can buy or sell INJ.",
-  ].join("\n");
+  ];
+  const { getEnv } = await import("../config/env.js");
+  if (getEnv().REFERRALS_ENABLED) {
+    lines.push("", "Invite friends with /referrals.");
+  }
+  const welcomeMsg = lines.join("\n");
 
   await ctx.reply(welcomeMsg, {
     parse_mode: "HTML",
