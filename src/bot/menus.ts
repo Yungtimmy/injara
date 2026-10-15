@@ -1,4 +1,5 @@
 import { InlineKeyboard } from "grammy";
+import { getEnv } from "../config/env.js";
 
 function addMenuRows(kb: InlineKeyboard): InlineKeyboard {
   return kb
@@ -11,7 +12,12 @@ function addMenuRows(kb: InlineKeyboard): InlineKeyboard {
     .text("WITHDRAW", "m:withdraw")
     .text("HELP", "m:help")
     .row()
-    .url("SUPPORT", "https://t.me/tebasv2");
+    .url("SUPPORT", getEnv().SUPPORT_URL);
+}
+
+/** URL button that opens the support group. */
+export function supportKeyboard(): InlineKeyboard {
+  return new InlineKeyboard().url("SUPPORT", getEnv().SUPPORT_URL);
 }
 
 export function mainMenu(): InlineKeyboard {

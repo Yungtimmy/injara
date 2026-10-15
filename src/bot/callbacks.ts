@@ -2,7 +2,7 @@ import type { MyContext } from "./bot.js";
 import { prisma } from "../db/prisma.js";
 import { injBaseToHuman, koboToNgnString, sellPayoutFromOrder, wholeNumericToBigInt } from "../domain/money.js";
 import { FLW_PAYOUT_FEE_KOBO } from "../config/constants.js";
-import { mainMenu } from "./menus.js";
+import { mainMenu, supportKeyboard } from "./menus.js";
 import { isAdmin } from "./admin/utils.js";
 import { friendlyOrderError } from "../services/orders.js";
 import { childLogger } from "../utils/logger.js";
@@ -253,6 +253,7 @@ export async function replyHelp(ctx: MyContext): Promise<void> {
     "/bank - manage bank accounts",
     "/orders - recent orders",
     "/help - this message",
+    "/support - Injara support group",
     "/cancel - cancel your open order",
     ...(getEnv().REFERRALS_ENABLED ? ["/referrals - your link, earnings, and withdrawal"] : []),
     "",
@@ -262,10 +263,19 @@ export async function replyHelp(ctx: MyContext): Promise<void> {
     "- Payment window: 45 minutes",
     "- Deposit window: 15 minutes",
     "",
-    "For support, click 'Support' and describe your issue.",
+    `Support: ${getEnv().SUPPORT_URL}`,
   ].join("\n");
 
   await ctx.reply(helpText, { reply_markup: mainMenu() });
+}
+
+/** /support replies with the same group URL the SUPPORT button opens. */
+export async function replySupport(ctx: MyContext): Promise<void> {
+  const { getEnv } = await import("../config/env.js");
+  const url = getEnv().SUPPORT_URL;
+  await ctx.reply(`Open the Injara support group:\n${url}`, {
+    reply_markup: supportKeyboard(),
+  });
 }
 
 const OPEN_PENDING_STATUSES = [

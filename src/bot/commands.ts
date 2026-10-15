@@ -1,6 +1,6 @@
 import type { Bot } from "grammy";
 import type { MyContext } from "./bot.js";
-import { replyRecentOrders, replyHelp } from "./callbacks.js";
+import { replyRecentOrders, replyHelp, replySupport } from "./callbacks.js";
 
 /**
  * Slash-command aliases for the main-menu buttons. Each command enters the
@@ -12,6 +12,7 @@ import { replyRecentOrders, replyHelp } from "./callbacks.js";
  *   /bank     → "manage-banks" conversation (add/list/delete bank accounts)
  *   /orders   → recent-orders view (same as the ORDERS button)
  *   /help     → help text (same as the HELP button)
+ *   /support  → Injara support group (same URL as the SUPPORT button)
  *   /withdraw → "withdraw" conversation
  */
 export function registerSlashCommands(bot: Bot<MyContext>): void {
@@ -45,6 +46,10 @@ export function registerSlashCommands(bot: Bot<MyContext>): void {
 
   bot.command("help", async (ctx) => {
     await replyHelp(ctx);
+  });
+
+  bot.command("support", async (ctx) => {
+    await replySupport(ctx);
   });
 
   bot.command("referrals", async (ctx) => {
