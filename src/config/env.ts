@@ -6,6 +6,8 @@ import {
   PAYOUT_SWEEP_MONTHLY_LIMIT_DEFAULT,
 } from "./constants.js";
 
+const DEFAULT_SUPPORT_URL = "https://t.me/injaratg";
+
 function blankToUndefined(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   const raw = String(value).trim();
@@ -87,6 +89,26 @@ const envSchema = z.object({
   ENABLE_TELEGRAM_ALLOWLIST: z.string().default("false").transform((v) => v === "true"),
   ADMIN_TELEGRAM_IDS: z.string().default(""),
   ADMIN_ALERT_CHAT_ID: z.string().default(""),
+  // Support button and /support. Blank uses the Injara group.
+  SUPPORT_URL: z.preprocess((value) => {
+    if (value === undefined || value === null) return DEFAULT_SUPPORT_URL;
+    const raw = String(value).trim();
+    return raw === "" ? DEFAULT_SUPPORT_URL : raw;
+  }, z.string().superRefine((value, ctx) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      ctx.addIssue({ code: "custom", message: "SUPPORT_URL must be an http(s) URL" });
+      return;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      ctx.addIssue({ code: "custom", message: "SUPPORT_URL must use http or https" });
+    }
+    if (!parsed.hostname) {
+      ctx.addIssue({ code: "custom", message: "SUPPORT_URL must include a host" });
+    }
+  })),
 
   ADMIN_TOTP_SECRET: z.string().default(""),
   OPS_TOKEN: z.string().default(""),

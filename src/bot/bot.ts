@@ -364,7 +364,7 @@ export function createBot(): Bot<MyContext> {
     await applyFreeze(ctx, String(ctx.match ?? ""), false);
   });
 
-  // /buy /sell /bank /orders /help /withdraw — same flows as the menu buttons.
+  // /buy /sell /bank /orders /help /support /withdraw — same flows as the menu buttons.
   registerSlashCommands(bot);
 
   bot.on("callback_query:data", handleCallbacks);

@@ -37,6 +37,15 @@ describe("proxy env validation", () => {
     expect(env.PAYOUT_SWEEP_HOURLY_LIMIT).toBe(6);
     expect(env.PAYOUT_SWEEP_DAILY_LIMIT).toBe(24);
     expect(env.PAYOUT_SWEEP_MONTHLY_LIMIT).toBe(50);
+    expect(env.SUPPORT_URL).toBe("https://t.me/injaratg");
+  });
+
+  it("defaults a blank SUPPORT_URL and accepts an http(s) override", () => {
+    expect(loadEnv({ ...base, SUPPORT_URL: "  " }).SUPPORT_URL).toBe("https://t.me/injaratg");
+    expect(loadEnv({ ...base, SUPPORT_URL: "https://t.me/example" }).SUPPORT_URL).toBe(
+      "https://t.me/example",
+    );
+    expect(() => loadEnv({ ...base, SUPPORT_URL: "not a url" })).toThrow();
   });
 
   it("accepts proxy scope and poll intervals, and treats blanks as the defaults", () => {

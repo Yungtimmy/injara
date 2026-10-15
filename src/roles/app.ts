@@ -37,7 +37,7 @@ export async function startApp(env: Env): Promise<void> {
   log.info({ port }, "HTTP server started");
 
   // Best-effort: publish the slash-command menu so Telegram autocompletes
-  // /buy /sell /bank /orders /help in the client UI.
+  // /buy /sell /bank /orders /help /support in the client UI.
   const commands = [
     { command: "start", description: "Open Injara" },
     { command: "buy", description: "Buy INJ" },
@@ -45,10 +45,11 @@ export async function startApp(env: Env): Promise<void> {
     { command: "bank", description: "Manage bank accounts" },
     { command: "orders", description: "Recent orders" },
     { command: "help", description: "How Injara works" },
+    { command: "support", description: "Injara support group" },
     { command: "cancel", description: "Cancel your open order" },
   ];
   if (env.REFERRALS_ENABLED) {
-    commands.splice(6, 0, { command: "referrals", description: "Referral link and balance" });
+    commands.splice(7, 0, { command: "referrals", description: "Referral link and balance" });
   }
   await bot.api
     .setMyCommands(commands)
