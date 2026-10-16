@@ -27,3 +27,4 @@ curl -H "x-ops-token: $OPS_TOKEN" https://<your-host>/ops/egress-ip
 ```
 
 `egressIp` is the direct address. `flutterwaveProxy.egressIp` is the address Flutterwave sees for proxied calls. `flutterwaveProxy.host` is the proxy hostname. `flutterwaveProxy.scope` is `transfers` or `all`.
+<!-- rebuild 2026-10-16 -->
