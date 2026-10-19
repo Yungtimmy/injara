@@ -156,7 +156,16 @@ export async function resolveAccount(
   }
 
   if (!response.ok || data.status !== "success") {
-    log.error({ status: response.status, data }, "FLW resolve account failed");
+    // Code and Flutterwave's message only. An error body that echoes the
+    // account number is reduced to the last four digits.
+    const accountNumber = data.data?.account_number;
+    const safeData = accountNumber
+      ? { ...data, data: { ...data.data, account_number: `****${accountNumber.slice(-4)}` } }
+      : data;
+    log.error(
+      { status: response.status, bankCode, flwMessage: data.message, data: safeData },
+      "FLW resolve account failed",
+    );
     throw new Error(data.message || `FLW resolve failed: ${response.status}`);
   }
 

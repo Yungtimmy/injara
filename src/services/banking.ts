@@ -5,19 +5,11 @@ import { encrypt, decrypt } from "../utils/crypto.js";
 
 const log = childLogger({ service: "banking" });
 
-// Standard NIBSS bank codes used by Flutterwave's NG endpoints.
-// NOTE: Flutterwave's /banks/NG list is authoritative — this map is only a
-// fallback for when the list is unavailable, so it must use the SAME code
-// scheme (3-digit NIBSS or 6-digit MMO codes) that the list returns.
+// Single-code banks. Flutterwave's /banks/NG list is what the picker shows;
+// this only fills in when that list code is missing or the name is the
+// well-known short form ("GTBank" → 058). Fintech wallets with more than
+// one published code live in FINTECH_CODE_FAMILIES instead.
 const NIBSS_CODE_MAP: Record<string, string> = {
-  moniepointmicrofinancebank: "50515",
-  moniepointmfb: "50515",
-  moniepoint: "50515",
-  opaydigital: "999992",
-  opay: "999992",
-  palmpay: "999991",
-  kuda: "50211",
-  kudamicrofinancebank: "50211",
   accessbank: "044",
   gtbank: "058",
   gtb: "058",
@@ -55,15 +47,72 @@ function normalizeBankName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function getNibssCode(bankName: string, flwCode: string): string {
-  const normalized = normalizeBankName(bankName);
-  log.debug({ normalized, bankName, flwCode }, "NIBSS code lookup");
-  if (NIBSS_CODE_MAP[normalized]) {
-    const code = NIBSS_CODE_MAP[normalized]!;
-    log.debug({ mappedCode: code }, "NIBSS code mapped");
-    return code;
+/**
+ * Wallets Flutterwave's bank list and its account-resolve endpoint disagree on.
+ * `codes` is the order to try. The code the picker passed in is appended when
+ * it is not already in that list, so a newly published list code is still tried.
+ *
+ * PalmPay: on 2026-10-19 live resolve rejected 100033 with "Unknown Bank Code".
+ * 100033 is PalmPay's own / NIBSS mobile-money code (Monnify lists it too).
+ * 999991 is the code Paystack's bank list publishes for PalmPay, and the one
+ * to try first. Flutterwave's docs say to use the code from GET /banks/NG and
+ * do not publish a PalmPay row, so 999991 is not confirmed against their API.
+ *
+ * OPay, Moniepoint, and Kuda have the same split (Paystack/short code vs the
+ * 6-digit NIBSS institution code) and get the same treatment.
+ */
+const FINTECH_CODE_FAMILIES: ReadonlyArray<{ names: readonly string[]; codes: readonly string[] }> = [
+  { names: ["palmpay"], codes: ["999991", "100033"] },
+  { names: ["opay", "paycom"], codes: ["999992", "100004"] },
+  { names: ["moniepoint"], codes: ["50515", "090405"] },
+  { names: ["kuda"], codes: ["50211", "090267"] },
+];
+
+function nameMatchesKey(normalized: string, key: string): boolean {
+  // Exact or prefix, so "PalmPay", "PALMPAY", and "PalmPay Limited" all hit
+  // while a short key like "opay" does not match an unrelated name that
+  // merely contains those letters.
+  return normalized === key || normalized.startsWith(key);
+}
+
+function pushUnique(out: string[], code: string | undefined): void {
+  const trimmed = code?.trim();
+  if (!trimmed || out.includes(trimmed)) return;
+  out.push(trimmed);
+}
+
+/**
+ * Bank codes to send to Flutterwave account-resolve, most plausible first.
+ * The code Flutterwave actually accepts is the one that must be stored.
+ */
+export function resolveBankCodeCandidates(bankName: string | undefined, listCode: string): string[] {
+  const normalized = bankName ? normalizeBankName(bankName) : "";
+  const ordered: string[] = [];
+
+  for (const family of FINTECH_CODE_FAMILIES) {
+    const nameHit = normalized !== "" && family.names.some((key) => nameMatchesKey(normalized, key));
+    const codeHit = family.codes.includes(listCode.trim());
+    if (!nameHit && !codeHit) continue;
+    for (const code of family.codes) pushUnique(ordered, code);
+    pushUnique(ordered, listCode);
+    return ordered;
   }
-  return flwCode;
+
+  if (normalized && NIBSS_CODE_MAP[normalized]) {
+    pushUnique(ordered, NIBSS_CODE_MAP[normalized]);
+  }
+  pushUnique(ordered, listCode);
+  return ordered;
+}
+
+/** Flutterwave rejected the code itself, so another candidate is worth trying. */
+function isRejectedBankCodeMessage(message: string): boolean {
+  return /unknown bank code|invalid bank code|invalid account bank|unrecognized bank|destbankcode/i.test(message);
+}
+
+function flwErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  return "unknown error";
 }
 
 export interface ResolvedAccount {
@@ -100,7 +149,7 @@ export async function resolveBankAccount(
   // require live keys and will validate the account for real.
   if (env.FLW_ENV === "sandbox") {
     log.warn(
-      { bankCode, bankName, accountNumber },
+      { bankCode, bankName, accountLast4: accountNumber.slice(-4) },
       "FLW_ENV=sandbox — mocking account resolve (sandbox cannot verify real accounts)",
     );
     const banks = await listBanksNG();
@@ -114,38 +163,37 @@ export async function resolveBankAccount(
   }
 
   const { resolveAccount: flwResolveAccount } = await import("./flutterwave.js");
-  const nibssCode = bankName ? getNibssCode(bankName, bankCode) : bankCode;
-  log.debug({ bankCode, nibssCode, bankName, accountNumber }, "Resolving bank account with Flutterwave");
+  const candidates = resolveBankCodeCandidates(bankName, bankCode);
+  let failure: Error | undefined;
 
-  let result;
-  let acceptedCode = nibssCode;
-  try {
-    result = await flwResolveAccount(nibssCode, accountNumber);
-  } catch (err) {
-    // If the mapped/list code was rejected, fall back to the raw code once.
-    // IMPORTANT: the code FLW actually ACCEPTED is the one payouts must
-    // reuse — never store the code FLW rejected.
-    if (nibssCode !== bankCode) {
+  for (let i = 0; i < candidates.length; i++) {
+    const code = candidates[i]!;
+    try {
+      const result = await flwResolveAccount(code, accountNumber);
+      // The accepted code is what payouts must reuse. Never store a code
+      // Flutterwave rejected, even if that was the one in the bank list.
       log.warn(
-        { err, nibssCode, bankCode, bankName, accountNumber },
-        "Resolve failed with mapped code, retrying with original FLW code",
+        { bankCode: code, bankName, flwMessage: result.message ?? "success" },
+        "FLW resolve attempt accepted",
       );
-      result = await flwResolveAccount(bankCode, accountNumber);
-      acceptedCode = bankCode;
-    } else {
-      throw err;
+      const banks = await listBanksNG();
+      const bank = banks.find((b) => b.code === code);
+      return {
+        bankCode: code,
+        bankName: bank?.name ?? bankName ?? "Unknown",
+        accountNumber: result.data.account_number,
+        accountName: result.data.account_name,
+      };
+    } catch (err) {
+      const flwMessage = flwErrorMessage(err);
+      failure = err instanceof Error ? err : new Error(flwMessage);
+      log.warn({ bankCode: code, bankName, flwMessage }, "FLW resolve attempt failed");
+      const moreCandidates = i < candidates.length - 1;
+      if (!moreCandidates || !isRejectedBankCodeMessage(flwMessage)) break;
     }
   }
 
-  const banks = await listBanksNG();
-  const bank = banks.find((b) => b.code === acceptedCode);
-
-  return {
-    bankCode: acceptedCode,
-    bankName: bank?.name ?? bankName ?? "Unknown",
-    accountNumber: result.data.account_number,
-    accountName: result.data.account_name,
-  };
+  throw failure ?? new Error("FLW resolve failed");
 }
 
 export async function storeBankAccount(

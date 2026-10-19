@@ -135,7 +135,10 @@ async function selectBank(
     resolved = await conversation.external(() => resolveBankAccount(bank.code, accountNumber, bank.name));
   } catch (err) {
     const reason = (err as Error)?.message ?? "unknown error";
-    log.error({ err, bankCode: bank.code, accountNumber, bankName: bank.name }, "Failed to resolve account");
+    log.error(
+      { err, bankCode: bank.code, accountLast4: accountNumber.slice(-4), bankName: bank.name },
+      "Failed to resolve account",
+    );
     await ctx.reply(
       `Failed to resolve account: ${reason}\n\nCheck the account number and bank, then try again.`,
       { reply_markup: mainMenu() },
