@@ -19,6 +19,8 @@
  *   NGN (SELL): every order from quote to payout — QUOTED .. MANUAL_REVIEW —
  *               holds ngnAmountKobo - feeKobo (the exact quote-time
  *               reservation: payout + FLW transfer fee).
+ *               Referral withdrawals still PENDING or PROCESSING add their
+ *               reservedKobo on top. A settled withdrawal holds nothing.
  *
  * COMPLETED / EXPIRED / CANCELLED / REFUNDED orders hold nothing; if the
  * counter disagrees, this script is the source of truth.
@@ -74,11 +76,23 @@ const sellOrders = await prisma.order.findMany({
   orderBy: { createdAt: "asc" },
 });
 
+const referralHolds = await prisma.referralWithdrawal.findMany({
+  where: { status: { in: ["PENDING", "PROCESSING"] } },
+  select: { publicId: true, status: true, reservedKobo: true },
+  orderBy: { createdAt: "asc" },
+});
+
 let expectedInj = 0n;
 for (const o of buyOrders) expectedInj += BigInt(o.injAmountBase);
 
 let expectedNgn = 0n;
-for (const o of sellOrders) expectedNgn += BigInt(o.ngnAmountKobo) - BigInt(o.feeKobo);
+for (const o of sellOrders) {
+  const hold = BigInt(o.ngnAmountKobo) - BigInt(o.feeKobo);
+  if (hold > 0n) expectedNgn += hold;
+}
+for (const referral of referralHolds) {
+  if (referral.reservedKobo > 0n) expectedNgn += referral.reservedKobo;
+}
 
 const currentInj = BigInt(treasury.reservedInjBase);
 const currentNgn = treasury.reservedNgnKobo;
@@ -88,7 +102,7 @@ console.log(`Treasury reservation reconcile — mode: ${APPLY ? "APPLY" : "DRY R
 console.log(`INJ  current: ${currentInj.toString()} base (${injBaseToHuman(currentInj.toString())} INJ)`);
 console.log(`INJ  expected: ${expectedInj.toString()} base (${injBaseToHuman(expectedInj.toString())} INJ) from ${buyOrders.length} open BUY order(s)`);
 console.log(`NGN  current: ${currentNgn.toString()} kobo (NGN ${koboToNgnString(currentNgn)})`);
-console.log(`NGN  expected: ${expectedNgn.toString()} kobo (NGN ${koboToNgnString(expectedNgn)}) from ${sellOrders.length} open SELL order(s)`);
+console.log(`NGN  expected: ${expectedNgn.toString()} kobo (NGN ${koboToNgnString(expectedNgn)}) from ${sellOrders.length} open SELL order(s) and ${referralHolds.length} in-flight referral transfer(s)`);
 
 const injDelta = currentInj - expectedInj; // > 0: stuck/leaked reservation
 const ngnDelta = currentNgn - expectedNgn;
@@ -108,6 +122,14 @@ if (sellOrders.length > 0) {
   for (const o of sellOrders) {
     console.log(
       `  ${o.publicId} | ${o.status} | NGN ${koboToNgnString(BigInt(o.ngnAmountKobo) - BigInt(o.feeKobo))}`,
+    );
+  }
+}
+if (referralHolds.length > 0) {
+  console.log("\n— Referral transfers still holding NGN —");
+  for (const referral of referralHolds) {
+    console.log(
+      `  ${referral.publicId} | ${referral.status} | NGN ${koboToNgnString(referral.reservedKobo)}`,
     );
   }
 }

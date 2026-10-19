@@ -1,10 +1,10 @@
 import type { MyContext, MyConversation } from "../bot.js";
 import { injBaseToHuman } from "../../domain/money.js";
+import { formatWithdrawConfirm, formatWithdrawPrompt } from "../../services/withdraw-copy.js";
 import {
   quoteWithdraw,
   executeWithdraw,
   WithdrawError,
-  WITHDRAW_FEE_BASE,
   MIN_WITHDRAW_BASE,
 } from "../../services/withdraw.js";
 import { mainMenu } from "../menus.js";
@@ -49,16 +49,7 @@ export async function withdrawConversation(
     return;
   }
 
-  await ctx.reply(
-    [
-      "Withdraw INJ",
-      "",
-      `Available: ${balanceHuman} INJ`,
-      `Network fee: ${injBaseToHuman(WITHDRAW_FEE_BASE)} INJ`,
-      "",
-      "Enter the amount of INJ to withdraw (e.g. 0.05):",
-    ].join("\n"),
-  );
+  await ctx.reply(formatWithdrawPrompt(balanceHuman));
 
   const amountCtx = await conversation.waitFor("message:text");
   const amountText = amountCtx.message.text.trim();
@@ -91,18 +82,7 @@ export async function withdrawConversation(
     return;
   }
 
-  const confirmMsg = [
-    "Confirm Withdrawal",
-    "",
-    `Amount: ${quote.amountHuman} INJ`,
-    `Fee: ${quote.feeHuman} INJ`,
-    `Total: ${quote.totalHuman} INJ`,
-    "",
-    `To: ${toAddress}`,
-    "",
-    "Send YES to confirm or anything else to cancel.",
-  ].join("\n");
-  await ctx.reply(confirmMsg);
+  await ctx.reply(formatWithdrawConfirm(quote.amountHuman, toAddress));
 
   const confirmCtx = await conversation.waitFor("message:text");
   const confirmed = confirmCtx.message.text.trim().toUpperCase() === "YES";

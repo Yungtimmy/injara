@@ -4,6 +4,7 @@ import { childLogger } from "../utils/logger.js";
 import { validateInjectiveAddress } from "../domain/address.js";
 import { getBankBalance } from "./injective.js";
 import { injHumanToBase, injBaseToHuman } from "../domain/money.js";
+import { insufficientSellBalanceMessage, insufficientWithdrawMessage } from "./withdraw-copy.js";
 
 const log = childLogger({ service: "withdraw" });
 
@@ -116,7 +117,7 @@ export async function quoteWithdraw(
   }
   if (BigInt(balanceBase) < BigInt(totalBase)) {
     throw new WithdrawError(
-      `Insufficient balance. You need ${injBaseToHuman(totalBase)} INJ (amount + fee) but have ${injBaseToHuman(balanceBase)} INJ.`,
+      insufficientWithdrawMessage(totalBase, balanceBase),
       "INSUFFICIENT_BALANCE",
     );
   }
@@ -256,7 +257,7 @@ export async function pullSellDeposit(
   const gasBuffer = 1000000000000000n; // 0.001 INJ
   if (BigInt(balance) < BigInt(injAmountBase) + gasBuffer) {
     throw new WithdrawError(
-      `Insufficient INJ in your wallet to sell (amount + network gas needed). Balance: ${injBaseToHuman(balance)} INJ.`,
+      insufficientSellBalanceMessage(balance),
       "INSUFFICIENT_BALANCE",
     );
   }
