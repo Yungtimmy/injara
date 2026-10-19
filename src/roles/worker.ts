@@ -11,6 +11,7 @@ import { runDepositWatcher } from "../workers/deposit-watcher.js";
 import { runTreasurySyncer } from "../workers/treasury-syncer.js";
 import { runChargeVerifySweeper } from "../workers/charge-verify-sweeper.js";
 import { runPayoutStatusSweeper } from "../workers/payout-status-sweeper.js";
+import { runStaleReservationSweeper } from "../workers/stale-reservation-sweeper.js";
 
 const log = logger;
 
@@ -57,6 +58,7 @@ export async function startWorker(env: Env): Promise<void> {
     ["outbox-processor", runOutboxProcessor],
     ["payment-window-sweeper", runPaymentWindowSweeper],
     ["quote-sweeper", runQuoteSweeper],
+    ["stale-reservation-sweeper", runStaleReservationSweeper],
     ["deposit-window-sweeper", runDepositWindowSweeper],
     ["treasury-syncer", runTreasurySyncer],
     ["charge-verify-sweeper", runChargeVerifySweeper],

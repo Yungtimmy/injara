@@ -19,8 +19,15 @@ export async function runDepositWindowSweeper(): Promise<void> {
       const orders = await prisma.order.findMany({
         where: {
           orderType: "SELL",
-          status: { in: ["AWAITING_DEPOSIT", "DEPOSIT_DETECTED"] },
-          depositWindowEndsAt: { lt: new Date() },
+          OR: [
+            {
+              status: { in: ["AWAITING_DEPOSIT", "DEPOSIT_DETECTED"] },
+              depositWindowEndsAt: { lt: new Date() },
+            },
+            // A null window never matches `lt`, so the order would keep its
+            // naira forever. Nothing is counting down — expire it.
+            { status: "AWAITING_DEPOSIT", depositWindowEndsAt: null },
+          ],
         },
         take: 50,
       });

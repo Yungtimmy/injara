@@ -12,6 +12,12 @@ const log = childLogger({ worker: "quote-sweeper" });
  * sell quotes eventually fail with "Insufficient NGN in treasury". BUY orders
  * reserve nothing at quote time (the INJ reservation happens at accept), so
  * they only need the status flip.
+ *
+ * Only orders still QUOTED are selected. Once a quote is EXPIRED or CANCELLED
+ * the release is a subtraction on the shared treasury counter, not a balance
+ * stored on the quote. If that subtraction was skipped (the old bulk expire)
+ * or overwritten by a concurrent cancel, this sweeper will not visit the
+ * quote again. The stale-reservation sweeper returns those holds.
  */
 export async function runQuoteSweeper(): Promise<void> {
   const POLL_INTERVAL = 15_000;

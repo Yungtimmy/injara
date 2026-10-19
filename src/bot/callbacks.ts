@@ -323,6 +323,20 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
     return;
   }
 
+  if (
+    action === "stale" ||
+    action === "staleok" ||
+    action === "staleyes" ||
+    action === "staleno" ||
+    action === "recon" ||
+    action === "reconyes" ||
+    action === "reconno"
+  ) {
+    const { handleReservationAdminCallback } = await import("./admin/reservations.js");
+    await handleReservationAdminCallback(ctx, action);
+    return;
+  }
+
   switch (action) {
     case "treasury": {
       const { getTreasury, availableInj } = await import("../services/treasury.js");
@@ -334,6 +348,7 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
         where: { status: { in: ["PENDING", "PROCESSING"] } },
       });
 
+      const { InlineKeyboard } = await import("grammy");
       await ctx.reply(
         [
           "🏦 Treasury Balance",
@@ -349,6 +364,12 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
           `Payouts pending: ${pendingPayouts} | failed: ${failedPayouts}`,
           `Last synced: ${treasury.lastSyncedAt.toISOString()}`,
         ].join("\n"),
+        {
+          reply_markup: new InlineKeyboard()
+            .text("Stale reservations", "a:stale")
+            .row()
+            .text("Reconcile reservations", "a:recon"),
+        },
       );
       break;
     }

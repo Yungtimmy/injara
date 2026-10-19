@@ -205,6 +205,16 @@ const envSchema = z.object({
   RESERVED_STUCK_ALERT_MIN: z.coerce.number().int().default(60),
   // Minimum seconds between repeated stuck-reservation alerts. Default 2h.
   RESERVED_STUCK_ALERT_COOLDOWN_SEC: z.coerce.number().int().default(7_200),
+  // Minutes after a sell quote (or an unpaid buy) before a reservation with
+  // no deposit and no payout is returned to the available pool. The quote and
+  // deposit sweepers still release on their own clocks; this is the backstop
+  // for quotes that already expired or were cancelled without giving the
+  // naira back. Negative disables the backstop. Default 30.
+  STALE_RESERVATION_RELEASE_MIN: intEnv(30),
+  // Seconds between admin alerts when the shared reservation counter does not
+  // match what open orders still need. The alert does not change the counter.
+  // Negative disables it. Default 2h.
+  RESERVATION_DRIFT_ALERT_COOLDOWN_SEC: intEnv(7_200),
 
   MAINTENANCE_MODE: z.string().default("false").transform((v) => v === "true"),
   BUY_ENABLED: z.string().default("true").transform((v) => v === "true"),

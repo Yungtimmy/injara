@@ -302,14 +302,20 @@ export async function cancelOrder(
       if (claimed.count === 0) {
         throw new OrderError("Order state changed, try again.", "INVALID_STATUS");
       }
+      // Order row first, then the treasury row — the same order the quote and
+      // deposit sweepers use. The lock makes this subtraction and theirs line
+      // up; without it the later write puts back the number the earlier one
+      // already reduced, and the naira stays reserved on a cancelled quote.
+      await tx.$executeRaw`SELECT id FROM treasury WHERE id = 1 FOR UPDATE`;
       const treasury = await tx.treasuryState.findUnique({ where: { id: 1 } });
-      if (treasury) {
-        const current = treasury.reservedNgnKobo;
-        await tx.treasuryState.update({
-          where: { id: 1 },
-          data: { reservedNgnKobo: current > release ? current - release : 0n },
-        });
+      if (!treasury) {
+        throw new OrderError("Treasury unavailable, try again.", "NGN_UNKNOWN");
       }
+      const current = treasury.reservedNgnKobo;
+      await tx.treasuryState.update({
+        where: { id: 1 },
+        data: { reservedNgnKobo: current > release ? current - release : 0n },
+      });
     });
     return {
       cancelled: true,
@@ -865,8 +871,15 @@ export async function acceptSellQuote(orderId: string): Promise<{
     Date.now() + env.DEPOSIT_WINDOW_SEC * 1000,
   );
 
-  await prisma.order.update({
-    where: { id: orderId },
+  // CAS: a quote the sweeper just expired must not be pulled back to
+  // AWAITING_DEPOSIT. That rewrite kept the expired status from sticking
+  // while the naira release (or a second release) no longer matched the order.
+  const claimed = await prisma.order.updateMany({
+    where: {
+      id: orderId,
+      status: "QUOTED",
+      quoteExpiresAt: { gt: new Date() },
+    },
     data: {
       status: "AWAITING_DEPOSIT",
       depositMemo,
@@ -874,6 +887,16 @@ export async function acceptSellQuote(orderId: string): Promise<{
       awaitingDepositAt: new Date(),
     },
   });
+  if (claimed.count === 0) {
+    const fresh = await prisma.order.findUnique({
+      where: { id: orderId },
+      select: { status: true },
+    });
+    if (fresh?.status === "QUOTED") {
+      throw new OrderError("Quote has expired", "QUOTE_EXPIRED");
+    }
+    throw new OrderError("Order is not in QUOTED status", "INVALID_STATUS");
+  }
 
   return { memo: depositMemo, treasuryAddress: env.TREASURY_INJ_ADDRESS };
 }
