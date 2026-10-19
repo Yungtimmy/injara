@@ -61,18 +61,20 @@ export function warnIfAdminAlertsUnrouted(logger: {
   }
 }
 
-export async function notifyBuyComplete(order: Order & { user: User }): Promise<void> {
-  const injHuman = injBaseToHuman(order.injAmountBase);
-  const ngnHuman = koboToNgnString(order.ngnAmountKobo);
-  const feeHuman = koboToNgnString(order.feeKobo);
-
-  const msg = [
+/** Receipt after a buy. NGN Paid is the full amount collected. The fee is not listed. */
+export function formatBuyCompleteMessage(order: {
+  publicId: string;
+  injAmountBase: string;
+  ngnAmountKobo: bigint | string;
+  txHash?: string | null;
+  injAddress: string;
+}): string {
+  return [
     `Buy Order Completed`,
     ``,
     `Order: ${order.publicId}`,
-    `INJ Amount: ${injHuman} INJ`,
-    `NGN Paid: NGN ${ngnHuman}`,
-    `Fee: NGN ${feeHuman}`,
+    `INJ Amount: ${injBaseToHuman(order.injAmountBase)} INJ`,
+    `NGN Paid: NGN ${koboToNgnString(BigInt(order.ngnAmountKobo))}`,
     order.txHash ? `Tx Hash: ${order.txHash}` : ``,
     ``,
     `Your INJ has been sent to:`,
@@ -80,34 +82,39 @@ export async function notifyBuyComplete(order: Order & { user: User }): Promise<
   ]
     .filter(Boolean)
     .join("\n");
+}
 
-  await sendMessage(order.user.telegramId, msg);
+export async function notifyBuyComplete(order: Order & { user: User }): Promise<void> {
+  await sendMessage(order.user.telegramId, formatBuyCompleteMessage(order));
 }
 
 export async function notifyReferralPaid(telegramId: string, text: string): Promise<void> {
   await sendMessage(telegramId, text);
 }
 
-export async function notifySellComplete(order: Order & { user: User }): Promise<void> {
-  const injHuman = injBaseToHuman(order.injAmountBase);
-  // What actually landed in the user's bank account (net of fees).
-  const ngnHuman = koboToNgnString(
-    sellPayoutFromOrder(order, FLW_PAYOUT_FEE_KOBO),
-  );
-
-  const msg = [
+/** Receipt after a sell. NGN Received is the bank payout, costs already deducted. */
+export function formatSellCompleteMessage(order: {
+  publicId: string;
+  injAmountBase: string;
+  ngnAmountKobo: bigint | string;
+  feeKobo: bigint | string;
+}): string {
+  const ngnHuman = koboToNgnString(sellPayoutFromOrder(order, FLW_PAYOUT_FEE_KOBO));
+  return [
     `Sell Order Completed`,
     ``,
     `Order: ${order.publicId}`,
-    `INJ Sold: ${injHuman} INJ`,
+    `INJ Sold: ${injBaseToHuman(order.injAmountBase)} INJ`,
     `NGN Received: NGN ${ngnHuman}`,
     ``,
     `Payment has been sent to your bank account.`,
   ]
     .filter(Boolean)
     .join("\n");
+}
 
-  await sendMessage(order.user.telegramId, msg);
+export async function notifySellComplete(order: Order & { user: User }): Promise<void> {
+  await sendMessage(order.user.telegramId, formatSellCompleteMessage(order));
 }
 
 export async function notifyOrderExpired(

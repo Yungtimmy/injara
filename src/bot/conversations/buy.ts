@@ -1,5 +1,6 @@
 import type { MyContext, MyConversation } from "../bot.js";
-import { injBaseToHuman, koboToNgnString } from "../../domain/money.js";
+import { injBaseToHuman } from "../../domain/money.js";
+import { formatBuyQuoteMessage } from "../buy-quote-text.js";
 import { createBuyQuote, friendlyOrderError } from "../../services/orders.js";
 import { getBankBalance } from "../../services/injective.js";
 import { quoteConfirmKeyboard, mainMenu } from "../menus.js";
@@ -67,9 +68,6 @@ export async function buyConversation(
     return;
   }
 
-  const { getSpot } = await import("../../services/pricing.js");
-  const price = await getSpot();
-
   // NB: deliberately NO NGN-pool check on the BUY path. A buy charges the
   // customer NGN and only consumes INJ inventory (enforced in createBuyQuote
   // via canBuyInj); the payment INCREASES the Flutterwave NGN balance, so a
@@ -88,27 +86,8 @@ export async function buyConversation(
     return;
   }
 
-  const injHuman = injBaseToHuman(quote.injAmountBase);
-  // ngnAmountKobo is the full charge; back out the fee to show the gross subtotal.
-  const feeKobo = BigInt(quote.feeKobo);
-  const subtotalHuman = koboToNgnString(BigInt(quote.ngnAmountKobo) - feeKobo);
-  const feeHuman = koboToNgnString(feeKobo);
-  const payableHuman = koboToNgnString(BigInt(quote.payableKobo));
-
-  const quoteMsg = [
-    "Buy Quote",
-    "",
-    `INJ Amount: ${injHuman} INJ`,
-    `INJ Price: NGN ${Number(price.injNgn).toLocaleString()}`,
-    "",
-    `NGN Subtotal: NGN ${subtotalHuman}`,
-    `Platform Fee: NGN ${feeHuman}`,
-    `Total Payable: NGN ${payableHuman}`,
-    "",
-    `Quote valid for 3 minutes`,
-    "",
-    `Order ID: ${quote.publicId}`,
-  ].join("\n");
+  // payableKobo is the full charge (fees already included) and the amount Flutterwave collects.
+  const quoteMsg = formatBuyQuoteMessage(quote);
 
   await ctx.reply(quoteMsg, {
     reply_markup: quoteConfirmKeyboard(quote.publicId),

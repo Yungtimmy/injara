@@ -1,7 +1,8 @@
 import type { MyContext } from "./bot.js";
 import { prisma } from "../db/prisma.js";
-import { injBaseToHuman, koboToNgnString, sellPayoutFromOrder, wholeNumericToBigInt } from "../domain/money.js";
+import { injBaseToHuman, koboToNgnString, sellPayoutFromOrder } from "../domain/money.js";
 import { FLW_PAYOUT_FEE_KOBO } from "../config/constants.js";
+import { formatRecentOrderLine } from "./order-summary-text.js";
 import { mainMenu, supportKeyboard } from "./menus.js";
 import { isAdmin } from "./admin/utils.js";
 import { friendlyOrderError } from "../services/orders.js";
@@ -210,16 +211,7 @@ export async function replyRecentOrders(ctx: MyContext): Promise<void> {
     return;
   }
 
-  const lines = orders.map((o) => {
-    const inj = injBaseToHuman(o.injAmountBase);
-    // NGN that changed hands for the user: BUY = amount charged,
-    // SELL = payout received (net of platform + FLW fees).
-    const ngn =
-      o.orderType === "BUY"
-        ? koboToNgnString(o.ngnAmountKobo)
-        : koboToNgnString(sellPayoutFromOrder(o, FLW_PAYOUT_FEE_KOBO));
-    return `${o.publicId} | ${o.orderType} | ${o.status} | ${inj} INJ | NGN ${ngn}`;
-  });
+  const lines = orders.map((o) => formatRecentOrderLine(o));
 
   await ctx.reply(
     `Recent Orders\n\n${lines.join("\n")}`,
@@ -428,6 +420,7 @@ async function handleAdminCallback(ctx: MyContext, action: string): Promise<void
       break;
     }
     case "revenue": {
+      const { buildRevenueStats } = await import("./admin/revenue.js");
       await ctx.reply(await buildRevenueStats());
       break;
     }
@@ -522,39 +515,3 @@ async function buildUsersStats(): Promise<string> {
   ].join("\n");
 }
 
-async function buildRevenueStats(): Promise<string> {
-  // Revenue = actual FEES_NGN ledger postings (booked at payment capture /
-  // payout time), NOT feeKobo summed over COMPLETED orders — a paid order
-  // stuck in PENDING/SENDING is still real revenue. The sum stays in
-  // Postgres so the admin screen does not load every fee row.
-  const now = Date.now();
-  const dayAgo = new Date(now - 24 * 3600 * 1000);
-  const weekAgo = new Date(now - 7 * 24 * 3600 * 1000);
-  const rows = await prisma.$queryRaw<Array<{ total: string; day: string; week: string }>>`
-    SELECT
-      COALESCE(SUM(amount_base::numeric), 0)::text AS total,
-      COALESCE(SUM(amount_base::numeric) FILTER (WHERE created_at >= ${dayAgo}), 0)::text AS day,
-      COALESCE(SUM(amount_base::numeric) FILTER (WHERE created_at >= ${weekAgo}), 0)::text AS week
-    FROM ledger_entries
-    WHERE account::text = 'FEES_NGN'
-      AND direction::text = 'credit'
-  `;
-  const row = rows[0] ?? { total: "0", day: "0", week: "0" };
-  const totalFees = wholeNumericToBigInt(row.total);
-  const fees24h = wholeNumericToBigInt(row.day);
-  const fees7d = wholeNumericToBigInt(row.week);
-
-  const completed = await prisma.order.count({ where: { status: "COMPLETED" } });
-  const buys = await prisma.order.count({ where: { status: "COMPLETED", orderType: "BUY" } });
-  const sells = completed - buys;
-
-  return [
-    "💰 Revenue (platform fees)",
-    "",
-    `Fees 24h: NGN ${koboToNgnString(fees24h)}`,
-    `Fees 7d: NGN ${koboToNgnString(fees7d)}`,
-    `Fees all-time: NGN ${koboToNgnString(totalFees)}`,
-    "",
-    `Completed orders: ${completed} (B${buys}/S${sells})`,
-  ].join("\n");
-}

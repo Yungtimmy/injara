@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { formatSellQuoteMessage, sellTransferFeeKobo } from "../../src/bot/sell-quote-text.js";
+import { koboToNgnString } from "../../src/domain/money.js";
+import { formatSellQuoteMessage } from "../../src/bot/sell-quote-text.js";
 
-describe("sell quote transfer fee", () => {
-  it("shows a bank transfer fee so gross minus both fees equals you receive", () => {
+const FEE_LANGUAGE = /fee|gas|%|gross|subtotal|platform/i;
+
+describe("sell quote message", () => {
+  it("shows only the naira the seller receives, after both costs", () => {
     const quote = {
       injAmountBase: "1000000000000000000",
       ngnAmountKobo: 1_021_552n,
@@ -10,28 +13,28 @@ describe("sell quote transfer fee", () => {
       payableKobo: 1_000_045n,
       publicId: "SELL-20261003-65B1",
     };
-    expect(sellTransferFeeKobo(quote)).toBe(1_075n);
-    const text = formatSellQuoteMessage(quote);
-    expect(text).toContain("NGN Gross: NGN 10215.52");
-    expect(text).toContain("Platform Fee: NGN 204.32");
-    expect(text).toContain("Bank Transfer Fee: NGN 10.75");
-    expect(text).toContain("You Receive: NGN 10000.45");
-    const gross = 1_021_552n;
-    const platform = 20_432n;
-    const transfer = sellTransferFeeKobo(quote);
-    const receive = 1_000_045n;
-    expect(gross - platform - transfer).toBe(receive);
-  });
+    const transferFee = quote.ngnAmountKobo - quote.feeKobo - quote.payableKobo;
+    expect(transferFee).toBe(1_075n);
+    expect(quote.ngnAmountKobo - quote.feeKobo - transferFee).toBe(quote.payableKobo);
 
-  it("hides the transfer fee line when it is zero", () => {
-    const text = formatSellQuoteMessage({
-      injAmountBase: "1000000000000000000",
-      ngnAmountKobo: 100_000n,
-      feeKobo: 2_000n,
-      payableKobo: 98_000n,
-      publicId: "SELL-20261003-0000",
-    });
-    expect(text).not.toContain("Bank Transfer Fee");
-    expect(text).toContain("You Receive: NGN 980.00");
+    const text = formatSellQuoteMessage(quote);
+    expect(text).toBe(
+      [
+        "Sell Quote",
+        "",
+        "INJ Amount: 1 INJ",
+        "",
+        "You Receive: NGN 10000.45",
+        "",
+        "Quote valid for 3 minutes",
+        "",
+        "Order ID: SELL-20261003-65B1",
+      ].join("\n"),
+    );
+    expect(text).toContain(`You Receive: NGN ${koboToNgnString(quote.payableKobo)}`);
+    expect(text).not.toMatch(FEE_LANGUAGE);
+    expect(text).not.toContain("10215.52");
+    expect(text).not.toContain("204.32");
+    expect(text).not.toContain("10.75");
   });
 });
