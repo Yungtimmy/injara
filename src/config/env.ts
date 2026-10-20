@@ -175,9 +175,9 @@ const envSchema = z.object({
       if (s === "" || !/^\d+$/.test(s)) return undefined;
       return s;
     }, z.coerce.number().int().optional()),
-  // Background NGN balance poll, in seconds. Blank uses 1800 (30 min).
+  // Background NGN balance poll, in seconds. Blank uses 300 (5 min).
   // 0 disables the timer. A payout still refreshes once, just before it sends.
-  FLW_NGN_BALANCE_SYNC_SEC: intEnv(1800),
+  FLW_NGN_BALANCE_SYNC_SEC: intEnv(300),
   // Unpaid-buy safety net. Webhooks confirm charges; this poll only covers
   // orders still awaiting payment. First check after FIRST seconds, then
   // every INTERVAL seconds, stopping when the payment window ends.

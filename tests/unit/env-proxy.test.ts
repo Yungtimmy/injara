@@ -31,7 +31,7 @@ describe("proxy env validation", () => {
     expect(env.FIXIE_URL).toBeUndefined();
     expect(resolveFlutterwaveProxyUrl(env)).toBeUndefined();
     expect(env.FLW_PROXY_SCOPE).toBe("transfers");
-    expect(env.FLW_NGN_BALANCE_SYNC_SEC).toBe(1800);
+    expect(env.FLW_NGN_BALANCE_SYNC_SEC).toBe(300);
     expect(env.CHARGE_VERIFY_FIRST_SEC).toBe(120);
     expect(env.CHARGE_VERIFY_INTERVAL_SEC).toBe(600);
     expect(env.PAYOUT_SWEEP_HOURLY_LIMIT).toBe(6);
@@ -68,7 +68,7 @@ describe("proxy env validation", () => {
       CHARGE_VERIFY_INTERVAL_SEC: "",
     });
     expect(blank.FLW_PROXY_SCOPE).toBe("transfers");
-    expect(blank.FLW_NGN_BALANCE_SYNC_SEC).toBe(1800);
+    expect(blank.FLW_NGN_BALANCE_SYNC_SEC).toBe(300);
     expect(blank.CHARGE_VERIFY_INTERVAL_SEC).toBe(600);
   });
 
